@@ -548,6 +548,68 @@ final class AetherFilmUITests: XCTestCase {
         #endif
     }
 
+    func testWebDAVConnectionValidationAndCancel() {
+        launch("--ui-empty")
+        openWebDAVConnection()
+        let connect = app.buttons.matching(NSPredicate(format: "identifier == %@", "webdav.connect")).firstMatch
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+        XCTAssertFalse(connect.isEnabled)
+
+        replaceText(in: "webdav.host", with: "alist.example.invalid")
+        XCTAssertTrue(connect.isEnabled)
+
+        XCTAssertTrue(element("webdav.port").waitForExistence(timeout: 5))
+        replaceText(in: "webdav.port", with: "0")
+        XCTAssertFalse(connect.isEnabled)
+        replaceText(in: "webdav.port", with: "5244")
+        XCTAssertTrue(connect.isEnabled)
+
+        capture("WebDAV connection form")
+        activate(element("webdav.cancel"))
+        XCTAssertTrue(waitUntilMissing(element("webdav.host"), timeout: 5))
+        XCTAssertTrue(element("library.empty").exists)
+    }
+
+    func testFavoritesAndSortFilterMenu() {
+        launch("--ui-fixtures")
+        let row = firstMediaRow
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        let itemID = row.identifier
+        openContextMenu(on: row)
+        activate(menuAction("加入收藏"))
+
+        selectSection(sidebar: "sidebar.favorites", menu: "source.favorites")
+        XCTAssertTrue(element(itemID).waitForExistence(timeout: 5))
+        capture("Favorites section with starred video")
+
+        selectLocalFiles()
+        XCTAssertTrue(element("browser.sortFilter").waitForExistence(timeout: 5))
+    }
+
+    func testPlaybackAspectRatioAudioDelayAndRepeatSettings() {
+        launch("--ui-fixtures")
+        XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 15))
+        activate(firstMediaRow)
+        showPlayerControls()
+        activate(element("player.options"))
+        XCTAssertTrue(app.navigationBars["播放设置"].waitForExistence(timeout: 5)
+                      || app.staticTexts["播放设置"].exists)
+        XCTAssertTrue(element("player.repeatMode").waitForExistence(timeout: 5))
+        XCTAssertTrue(element("player.skipInterval").exists)
+        XCTAssertTrue(element("player.skipIntro").exists)
+        #if os(iOS)
+        if !element("player.aspectMode").exists {
+            app.swipeUp()
+        }
+        #endif
+        XCTAssertTrue(element("player.aspectMode").waitForExistence(timeout: 5))
+        capture("Playback extended settings")
+        activate(element("player.options.done"))
+        showPlayerControls()
+        activate(element("player.close"))
+        XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 5))
+    }
+
     private func launch(_ arguments: String...) {
         app = XCUIApplication()
         app.launchArguments = ["--ui-testing", "--ui-test-session=\(session)",
@@ -621,6 +683,18 @@ final class AetherFilmUITests: XCTestCase {
         } else {
             activate(element("library.addMenu"))
             activate(element("library.connectSMB"))
+        }
+    }
+
+    private func openWebDAVConnection() {
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
+        if element("sidebar.connectWebDAV").exists {
+            activate(element("sidebar.connectWebDAV"))
+        } else if element("library.connectWebDAV").exists {
+            activate(element("library.connectWebDAV"))
+        } else {
+            activate(element("library.addMenu"))
+            activate(element("library.connectWebDAV"))
         }
     }
 

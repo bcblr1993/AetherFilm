@@ -4,13 +4,14 @@ import SwiftUI
 struct MediaRowView: View {
     let item: MediaItem
     var progress: PlaybackProgress?
+    var isFavorite = false
     @ScaledMetric(relativeTo: .title2) private var iconWidth = 32
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            Image(systemName: item.isDirectory ? "folder.fill" : "play.rectangle")
+            Image(systemName: iconName)
                 .font(.title2)
-                .foregroundStyle(item.isDirectory ? Color.accentColor : Color.secondary)
+                .foregroundStyle(iconColor)
                 .frame(width: iconWidth)
                 .accessibilityHidden(true)
 
@@ -25,11 +26,20 @@ struct MediaRowView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(item.fileExtension.uppercased())
+                        Text(formatBadgeText)
                             .font(.caption2.weight(.semibold))
                             .padding(.horizontal, 5)
                             .padding(.vertical, 2)
                             .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+                        ForEach(Array(item.metadata.badges.prefix(4)), id: \.self) { badge in
+                            Text(badge)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 2)
+                                .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
+                                .accessibilityHidden(true)
+                        }
                         Text(details)
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -40,11 +50,20 @@ struct MediaRowView: View {
                 if let progress, progress.canContinue, progress.duration > 0 {
                     ProgressView(value: progress.fraction)
                         .progressViewStyle(.linear)
+                        .tint(.accentColor)
+                        .controlSize(.small)
                         .accessibilityHidden(true)
                 }
             }
 
             Spacer(minLength: 4)
+
+            if isFavorite && !item.isDirectory {
+                Image(systemName: "star.fill")
+                    .font(.caption)
+                    .foregroundStyle(.yellow)
+                    .accessibilityHidden(true)
+            }
 
             if item.isDirectory {
                 Image(systemName: "chevron.right")
@@ -53,7 +72,7 @@ struct MediaRowView: View {
                     .accessibilityHidden(true)
             } else if progress?.isWatched == true {
                 Image(systemName: "checkmark.circle.fill")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.tint)
                     .accessibilityHidden(true)
             }
         }
@@ -63,6 +82,23 @@ struct MediaRowView: View {
         .accessibilityLabel(item.isDirectory ? item.name + "，文件夹" : item.title)
         .accessibilityValue(accessibilityDetail)
         .accessibilityIdentifier("media.row." + item.id)
+    }
+
+    private var formatBadgeText: String {
+        if item.isDirectStream { return "STREAM" }
+        let ext = item.fileExtension.uppercased()
+        return ext.isEmpty ? "VIDEO" : ext
+    }
+
+    private var iconName: String {
+        if item.isDirectory { return "folder.fill" }
+        if progress?.canContinue == true || progress?.isWatched == true { return "play.rectangle.fill" }
+        return "play.rectangle"
+    }
+
+    private var iconColor: Color {
+        if item.isDirectory || progress?.canContinue == true { return .accentColor }
+        return .secondary
     }
 
     private var details: String {

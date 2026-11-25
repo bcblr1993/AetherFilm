@@ -66,7 +66,7 @@ final class FilmPlaybackTests: XCTestCase {
                                  "The iOS playback test needs an initialized application scene.")
         previousKeyWindow = scene.windows.first(where: \.isKeyWindow)
         window = UIWindow(windowScene: scene)
-        window.frame = scene.coordinateSpace.bounds
+        window.frame = scene.effectiveGeometry.coordinateSpace.bounds
         window.rootViewController = UIViewController()
         surface = UIView(frame: window.bounds)
         surface.backgroundColor = .black

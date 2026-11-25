@@ -13,8 +13,14 @@ import FilmSources
     override func tearDown() async throws { try? FileManager.default.removeItem(at: directory) }
 
     private func makeStore(smb: (any SMBFileProviding)? = nil,
+                           webdav: (any WebDAVFileProviding)? = nil,
                            credentialsReader: (@MainActor (SMBConnection) throws -> SMBCredentials)? = nil) -> AppStore {
-        AppStore(library: LibraryStore(url: directory.appendingPathComponent("library.json")), smb: smb, credentialsReader: credentialsReader)
+        AppStore(
+            library: LibraryStore(url: directory.appendingPathComponent("library.json")),
+            smb: smb,
+            webdav: webdav,
+            credentialsReader: credentialsReader
+        )
     }
 
     func testResumeAndWatchedStateSurviveReopening() async throws {
@@ -333,6 +339,178 @@ import FilmSources
         XCTAssertEqual(store.playingItem?.id, second.id)
         XCTAssertEqual(store.progress(for: first)?.isWatched, true)
         await store.stopStreaming()
+    }
+
+    func testFavoritesPlaylistsSortingWatchFiltersAndBatchOperations() async throws {
+        let store = makeStore()
+        await store.load()
+        let first = MediaItem(name: "B.mkv", path: "/fixture/B.mkv", size: 200, modifiedAt: Date(timeIntervalSince1970: 100))
+        let second = MediaItem(name: "A.mkv", path: "/fixture/A.mkv", size: 500, modifiedAt: Date(timeIntervalSince1970: 300))
+        let third = MediaItem(name: "C.mkv", path: "/fixture/C.mkv", size: 100, modifiedAt: Date(timeIntervalSince1970: 200))
+        store.snapshot.localItems = [first, second, third]
+
+        XCTAssertEqual(store.displayItems.map(\.name), ["A.mkv", "B.mkv", "C.mkv"])
+        await store.setSortOrder(.fileSize, ascending: false)
+        XCTAssertEqual(store.displayItems.map(\.name), ["A.mkv", "B.mkv", "C.mkv"])
+        await store.setSortOrder(.modifiedDate, ascending: false)
+        XCTAssertEqual(store.displayItems.map(\.name), ["A.mkv", "C.mkv", "B.mkv"])
+
+        await store.toggleFavorite(second)
+        XCTAssertTrue(store.isFavorite(second))
+        XCTAssertEqual(store.favoriteItems.map(\.id), [second.id])
+
+        store.watchFilter = .favorites
+        XCTAssertEqual(store.displayItems.map(\.id), [second.id])
+        store.watchFilter = .all
+
+        await store.createPlaylist(name: "周末影单")
+        let playlist = try XCTUnwrap(store.playlists.first)
+        await store.addItem(first, toPlaylist: playlist.id)
+        await store.addItem(second, toPlaylist: playlist.id)
+        await store.select(.playlist(playlist.id))
+        XCTAssertEqual(store.displayItems.map(\.id), [first.id, second.id])
+
+        await store.removeItem(first, fromPlaylist: playlist.id)
+        XCTAssertEqual(store.displayItems.map(\.id), [second.id])
+
+        await store.select(.local)
+        await store.setSortOrder(.name, ascending: true)
+        await store.markAllWatched()
+        XCTAssertTrue(store.displayItems.allSatisfy { store.progress(for: $0)?.isWatched == true })
+        await store.clearAllProgress()
+        XCTAssertTrue(store.displayItems.allSatisfy { store.progress(for: $0) == nil })
+    }
+
+    func testDirectStreamAdditionAndPlaybackPreparation() async throws {
+        let store = makeStore()
+        await store.load()
+        try await store.addDirectStream(title: "4K Test Stream", urlString: "https://example.com/streams/demo.m3u8")
+        let streamItem = try XCTUnwrap(store.localItems.first)
+        XCTAssertTrue(streamItem.isDirectStream)
+        let prepared = try await store.preparePlayback(streamItem)
+        XCTAssertEqual(prepared.url.absoluteString, "https://example.com/streams/demo.m3u8")
+        await store.stopStreaming()
+    }
+
+    func testWebDAVSourceBrowseStreamingAndCleanup() async throws {
+        let webdavProvider = MockWebDAVProvider()
+        let connection = WebDAVConnection(name: "Alist", host: "fixture.invalid", port: 5244, rootPath: "dav/Movies", username: "viewer", useHTTPS: false)
+        let store = makeStore(
+            webdav: webdavProvider,
+            credentialsReader: { _ in SMBCredentials(username: "viewer", password: "secret") }
+        )
+        await store.load()
+        store.snapshot.webdavConnections = [connection]
+        await store.select(.webdav(connection.id))
+        XCTAssertEqual(store.currentPath, "dav/Movies")
+        XCTAssertEqual(store.displayItems.map(\.name), ["Interstellar.2014.2160p.mkv"])
+
+        let video = try XCTUnwrap(store.displayItems.first)
+        let prepared = try await store.preparePlayback(video)
+        let (data, _) = try await URLSession.shared.data(from: prepared.url)
+        XCTAssertEqual(data, Data("webdav-video-stream".utf8))
+        store.recordProgress(video, position: 10, duration: 100)
+        await store.removeWebDAVConnection(connection)
+        XCTAssertTrue(store.webdavConnections.isEmpty)
+        XCTAssertNil(store.progress(for: video))
+        await store.stopStreaming()
+    }
+
+    func testRepeatModesPreviousNextQueueAndSmartSubtitleAutoMatch() async throws {
+        let provider = SmartSubtitleProvider()
+        let source = SMBConnection(name: "SubNAS", host: "fixture.invalid", share: "Videos")
+        let store = makeStore(smb: provider, credentialsReader: { _ in SMBCredentials(username: "fixture", password: "") })
+        await store.load()
+        store.snapshot.connections = [source]
+        await store.select(.smb(source.id))
+        let ep1 = try XCTUnwrap(store.displayItems.first { $0.name == "Show.S01E01.mkv" })
+        let ep2 = try XCTUnwrap(store.displayItems.first { $0.name == "Show.S01E02.mkv" })
+
+        let matched = await store.autoMatchedSubtitle(for: ep1)
+        XCTAssertEqual(matched?.name, "Show.S01E01.zh-Hans.srt")
+
+        await store.play(ep2)
+        XCTAssertEqual(store.previousItem(before: ep2)?.id, ep1.id)
+        await store.playPrevious(before: ep2)
+        XCTAssertEqual(store.playingItem?.id, ep1.id)
+
+        await store.setRepeatMode(.repeatAll)
+        XCTAssertEqual(store.previousItem(before: ep1)?.id, ep2.id)
+        XCTAssertEqual(store.nextItem(after: ep2)?.id, ep1.id)
+    }
+
+    func testFilmPlayerAspectModesAudioDelayMuteAndChapterNavigation() {
+        let player = FilmPlayer()
+        XCTAssertEqual(player.aspectMode, .fit)
+        XCTAssertFalse(player.fillsScreen)
+        player.setAspectMode(.fill)
+        XCTAssertEqual(player.aspectMode, .fill)
+        XCTAssertTrue(player.fillsScreen)
+        player.setAspectMode(.ratio21x9)
+        XCTAssertEqual(player.aspectMode, .ratio21x9)
+        XCTAssertFalse(player.fillsScreen)
+        player.setVideoFill(true)
+        XCTAssertEqual(player.aspectMode, .fill)
+        XCTAssertTrue(player.fillsScreen)
+
+        player.setAudioDelay(0.25)
+        XCTAssertEqual(player.audioDelay, 0.25, accuracy: 0.001)
+        player.setAudioDelay(-999)
+        XCTAssertEqual(player.audioDelay, -60, accuracy: 0.001)
+
+        XCTAssertFalse(player.isMuted)
+        player.toggleMute()
+        XCTAssertTrue(player.isMuted)
+        player.setMuted(false)
+        XCTAssertFalse(player.isMuted)
+    }
+}
+
+private actor MockWebDAVProvider: WebDAVFileProviding {
+    private let payload = Data("webdav-video-stream".utf8)
+    func testWebDAVConnection(_ connection: WebDAVConnection, password: String) async throws { }
+    func listWebDAVDirectory(_ connection: WebDAVConnection, password: String, path: String) async throws -> [MediaItem] {
+        [
+            MediaItem(
+                name: "Interstellar.2014.2160p.mkv",
+                path: try SMBPath.joining(path, "Interstellar.2014.2160p.mkv"),
+                sourceID: connection.id,
+                size: Int64(payload.count)
+            )
+        ]
+    }
+    func webdavFileSize(_ connection: WebDAVConnection, password: String, path: String) async throws -> Int64 {
+        Int64(payload.count)
+    }
+    func readWebDAVFile(_ connection: WebDAVConnection, password: String, path: String, range: Range<Int64>) async throws -> Data {
+        payload.subdata(in: Int(range.lowerBound)..<min(payload.count, Int(range.upperBound)))
+    }
+    func testConnection(_ connection: SMBConnection, credentials: SMBCredentials) async throws { }
+    func listDirectory(_ connection: SMBConnection, credentials: SMBCredentials, path: String) async throws -> [MediaItem] {
+        try await listWebDAVDirectory(WebDAVConnection.fromSMBBridge(connection), password: credentials.password, path: path)
+    }
+    func fileSize(_ connection: SMBConnection, credentials: SMBCredentials, path: String) async throws -> Int64 {
+        Int64(payload.count)
+    }
+    func readFile(_ connection: SMBConnection, credentials: SMBCredentials, path: String, range: Range<Int64>) async throws -> Data {
+        payload.subdata(in: Int(range.lowerBound)..<min(payload.count, Int(range.upperBound)))
+    }
+}
+
+private actor SmartSubtitleProvider: SMBFileProviding {
+    func testConnection(_ connection: SMBConnection, credentials: SMBCredentials) async throws { }
+    func listDirectory(_ connection: SMBConnection, credentials: SMBCredentials, path: String) async throws -> [MediaItem] {
+        [
+            MediaItem(name: "Show.S01E01.mkv", path: "Show.S01E01.mkv", sourceID: connection.id),
+            MediaItem(name: "Show.S01E02.mkv", path: "Show.S01E02.mkv", sourceID: connection.id),
+            MediaItem(name: "Show.S01E01.en.srt", path: "Show.S01E01.en.srt", sourceID: connection.id),
+            MediaItem(name: "Show.S01E01.zh-Hans.srt", path: "Show.S01E01.zh-Hans.srt", sourceID: connection.id),
+            MediaItem(name: "Show.S01E02.zh-Hans.srt", path: "Show.S01E02.zh-Hans.srt", sourceID: connection.id)
+        ]
+    }
+    func fileSize(_ connection: SMBConnection, credentials: SMBCredentials, path: String) async throws -> Int64 { 32 }
+    func readFile(_ connection: SMBConnection, credentials: SMBCredentials, path: String, range: Range<Int64>) async throws -> Data {
+        Data("1\n00:00:00,000 --> 00:00:02,000\nSub\n".utf8)
     }
 }
 

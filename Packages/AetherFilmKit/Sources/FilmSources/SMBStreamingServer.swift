@@ -212,37 +212,54 @@ public actor SMBStreamingServer {
         var headersSent = false
         do {
             let request: SMBHTTPRequest
-            do { request = try SMBHTTPRequest(data: await client.readHTTPHeader()) }
-            catch {
+            let clientClosedWrite: Bool
+            do {
+                let (headerData, closedWrite) = try await client.readHTTPHeader()
+                request = try SMBHTTPRequest(data: headerData)
+                clientClosedWrite = closedWrite
+            } catch {
                 try await client.sendHTTP(SMBHTTPResponse(status: 400, length: 0).data)
+                try? await client.closeOutboundHTTP()
                 return
             }
             guard request.target == route else {
-                try await client.sendHTTP(SMBHTTPResponse(status: 404, length: 0).data); return
+                try await client.sendHTTP(SMBHTTPResponse(status: 404, length: 0).data)
+                try? await client.closeOutboundHTTP()
+                return
             }
             guard request.method == "GET" || request.method == "HEAD" else {
                 try await client.sendHTTP(SMBHTTPResponse(status: 405, length: 0, extraHeaders: ["Allow": "GET, HEAD"]).data)
+                try? await client.closeOutboundHTTP()
                 return
             }
             // RFC 9112 § 9.6: a client write half-close does not abandon the response.
             // Only transport errors cancel consumption; stop/deinit and write failures also release reads.
-            client.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, complete, error in
+            if clientClosedWrite {
 #if DEBUG
-                if error != nil { debugRequest?.record(.consumerTransportError) }
-                else if complete { debugRequest?.record(.consumerWriteEOF) }
+                debugRequest?.record(.consumerWriteEOF)
 #endif
-                if error != nil { onConsumerClosed() }
+            } else {
+                client.receive(minimumIncompleteLength: 1, maximumLength: 1) { _, _, complete, error in
+#if DEBUG
+                    if error != nil { debugRequest?.record(.consumerTransportError) }
+                    else if complete { debugRequest?.record(.consumerWriteEOF) }
+#endif
+                    if error != nil { onConsumerClosed() }
+                }
             }
             // HTTP Range is defined for GET. HEAD describes the complete representation.
             let rangeHeader = request.method == "GET" ? request.range : nil
             if size == 0 && rangeHeader == nil {
-                try await client.sendHTTP(SMBHTTPResponse(status: 200, length: 0, contentType: mimeType).data); return
+                try await client.sendHTTP(SMBHTTPResponse(status: 200, length: 0, contentType: mimeType).data)
+                try? await client.closeOutboundHTTP()
+                return
             }
             let range: ByteRange
             do { range = try ByteRange(header: rangeHeader, size: size) }
             catch {
                 try await client.sendHTTP(SMBHTTPResponse(status: 416, length: 0,
                                                          extraHeaders: ["Content-Range": "bytes */\(size)"]).data)
+                try? await client.closeOutboundHTTP()
                 return
             }
 #if DEBUG
@@ -257,7 +274,10 @@ public actor SMBStreamingServer {
 #if DEBUG
             debugRequest?.record(.headersSent, offset: range.lowerBound, count: range.length, httpStatus: response.status)
 #endif
-            guard request.method == "GET" else { return }
+            guard request.method == "GET" else {
+                try? await client.closeOutboundHTTP()
+                return
+            }
             var offset = range.lowerBound
             let end = range.upperBound + 1
             while offset < end {
@@ -290,9 +310,13 @@ public actor SMBStreamingServer {
 #endif
                 offset += Int64(data.count)
             }
+            try? await client.closeOutboundHTTP()
         } catch {
             if !headersSent, !Task.isCancelled {
                 try? await client.sendHTTP(SMBHTTPResponse(status: 502, length: 0).data)
+            }
+            if !Task.isCancelled {
+                try? await client.closeOutboundHTTP()
             }
         }
     }
@@ -365,23 +389,33 @@ struct SMBHTTPResponse: Sendable {
     }
 }
 
+private struct SMBHeaderChunk: Sendable {
+    let data: Data
+    let complete: Bool
+}
+
 private extension NWConnection {
-    func readHTTPHeader() async throws -> Data {
+    func readHTTPHeader() async throws -> (Data, Bool) {
         try await withSMBDeadline(seconds: 10) {
             var accumulated = Data()
+            var sawComplete = false
             let terminator = Data("\r\n\r\n".utf8)
             while accumulated.count <= 16 * 1_024 {
-                let chunk: Data = try await SMBNetworkWait.run(cancel: { self.cancel() }) { completion in
+                let chunk: SMBHeaderChunk = try await SMBNetworkWait.run(cancel: { self.cancel() }) { completion in
                     self.receive(minimumIncompleteLength: 1, maximumLength: 4 * 1_024) { data, _, complete, error in
                         if error != nil { completion(.failure(SMBError.connectionFailed)) }
-                        else if let data, !data.isEmpty { completion(.success(data)) }
+                        else if let data, !data.isEmpty { completion(.success(SMBHeaderChunk(data: data, complete: complete))) }
                         else if complete { completion(.failure(SMBError.connectionFailed)) }
-                        else { completion(.success(Data())) }
+                        else { completion(.success(SMBHeaderChunk(data: Data(), complete: complete))) }
                     }
                 }
-                accumulated.append(chunk)
+                accumulated.append(chunk.data)
+                if chunk.complete { sawComplete = true }
                 if let range = accumulated.range(of: terminator) {
-                    return accumulated.subdata(in: 0..<range.upperBound)
+                    return (accumulated.subdata(in: 0..<range.upperBound), sawComplete)
+                }
+                if sawComplete {
+                    throw SMBError.connectionFailed
                 }
             }
             throw SMBError.invalidResponse
@@ -399,6 +433,17 @@ private extension NWConnection {
 #if DEBUG
                     debugRequest?.record(error == nil ? .sendCallbackComplete : .sendCallbackFailed, count: byteCount)
 #endif
+                    if error != nil { completion(.failure(SMBError.connectionFailed)) }
+                    else { completion(.success(true)) }
+                })
+            }
+        }
+    }
+
+    func closeOutboundHTTP() async throws {
+        let _: Bool = try await withSMBDeadline(seconds: 5) {
+            try await SMBNetworkWait.run(cancel: { self.cancel() }) { completion in
+                self.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
                     if error != nil { completion(.failure(SMBError.connectionFailed)) }
                     else { completion(.success(true)) }
                 })
@@ -434,22 +479,26 @@ private final class SMBNetworkWait<Value: Sendable>: @unchecked Sendable {
                     return true
                 }
                 guard shouldStart else { continuation.resume(throwing: CancellationError()); return }
-                start { wait.finish($0) }
+                start { _ = wait.finish($0) }
             }
         } onCancel: {
             wait.lock.withLock { wait.cancelled = true }
-            wait.finish(.failure(CancellationError()))
-            cancel()
+            if wait.finish(.failure(CancellationError())) {
+                cancel()
+            }
         }
     }
 
-    private func finish(_ result: Result<Value, any Error>) {
+    @discardableResult
+    private func finish(_ result: Result<Value, any Error>) -> Bool {
         let continuation = lock.withLock {
             guard !finished else { return Optional<CheckedContinuation<Value, any Error>>.none }
             finished = true
             defer { self.continuation = nil }
             return self.continuation
         }
-        continuation?.resume(with: result)
+        guard let continuation else { return false }
+        continuation.resume(with: result)
+        return true
     }
 }

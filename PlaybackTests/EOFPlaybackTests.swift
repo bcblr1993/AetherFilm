@@ -60,7 +60,7 @@ final class EOFPlaybackTests: XCTestCase {
         let scene = try XCTUnwrap(scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first)
         previousKeyWindow = scene.windows.first(where: \.isKeyWindow)
         window = UIWindow(windowScene: scene)
-        window.frame = scene.coordinateSpace.bounds
+        window.frame = scene.effectiveGeometry.coordinateSpace.bounds
         window.rootViewController = UIViewController()
         surface = UIView(frame: window.bounds)
         surface.backgroundColor = .black

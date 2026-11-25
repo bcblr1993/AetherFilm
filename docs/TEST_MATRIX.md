@@ -1,3 +1,15 @@
+## 2026-10-23：代码审查、UI/UX 细节打磨与本机回归核验（临时构建已全部清理）
+
+本轮对工程配置、播放测试与共享 UI 进行全面审查与打磨：
+- **构建与警告修复**：在 `project.yml` 的 `AetherFilm-iOS`、`AetherFilmPlaybackTests-iOS`、`AetherFilmUITests-iOS` 目标补齐 `ARCHS: arm64`（与 macOS 目标及 `VLCKit-AetherFilm-native9-arm64.xcframework` 的单架构切片对齐，消除通用模拟器构建时的 `x86_64` 链接失败）；将 `PlaybackTests/` 五处 `scene.coordinateSpace.bounds` 迁移为 `scene.effectiveGeometry.coordinateSpace.bounds`，消除全部 5 条 iOS 26.0 废弃警告。
+- **UI/UX 与可访问性细节提升**：在保持所有既有 `accessibilityIdentifier`、`accessibilityLabel`、`accessibilityValue` 不变的前提下，优化 `MediaRowView` 的观看进度视觉层级（未看 / 继续观看高亮图标与进度条着色 / 已看完勾选着色）；在 `RootView` 为已设为常用目录的 SMB 路径增加视觉星标、为文件夹行补充“打开文件夹”上下文菜单及头部按钮悬停提示；在 `PlayerScreen` 为控制栏按钮补充快捷键 `.help(...)` 提示，并在“播放设置”中为“关闭字幕”及当前章节补充选中勾号、为“字幕大小”和“音量”补充实时百分比指示。
+- **本机测试与清理**：
+  - Python 脚本测试：`python3 -m unittest discover -s scripts/tests -p "test_*.py" -v` **16/16 通过**。
+  - `AetherFilmKit` 共享包测试：`swift test --package-path Packages/AetherFilmKit` **56/56 通过**（`FilmDomainTests` 9、`FilmLibraryTests` 6、`FilmSourcesTests` 41），真实 Impacket SMB2 集成测试 `SMBIntegrationTests` **5/5 通过**。
+  - iOS 27 模拟器（`AetherFilm-CI-Air-20261007-r1`）：`AetherFilmPlaybackTests-iOS` 完整播放 / 持久化 / 真实 SMB2 流式回归套件 **70 通过 / 0 失败 / 1 私人 NAS 条件跳过**（共 71 项已编译用例全部执行，`220.885s`）；`AetherFilmUITests-iOS` 完整 UI 套件 **20 通过 / 0 失败 / 1 条件跳过**（紧凑宽度横屏分栏跳过），修改后的 UI 专项回归全部通过。
+  - 双平台 `Debug`（`build-for-testing`）与 `Release` 构建均通过，Swift 编译器警告为 0。
+  - 每次测试后已立即删除 `/tmp/aetherfilm-*`、`.build`、`DerivedData`、`.xcresult` 及生成的 `.xcodeproj`，未产生任何磁盘残留。真机、完整桌面 Aqua UI、听音 / VoiceOver 与实际兼容恢复门禁按既有标准保持。
+
 ## 2026-10-09：Mac 回归通过与代码同步收尾
 
 最新原始 CI [37820191528](https://github.com/bcblr1993/AetherFilm/actions/runs/37820191528) @`86f46ee` 整体失败：Mac 62 通过 / 1 失败 / 1 私人 NAS 条件跳过，共享与平台构建任务通过。失败为短 GOP 2 倍速片尾跳转的目标实际输出。原始附件中有效正常时钟和新音视频输出实际存在约 101.5ms，两个测试观察点间隔约 106.0ms，未观察到该阶段。当前候选只将这一步观察间隔从 100ms 改为 10ms，保留原六秒期限、目标窗口、配对回调、输出计数和全部断言；生产代码未改，不能认证全部间歇失败根因已修复。

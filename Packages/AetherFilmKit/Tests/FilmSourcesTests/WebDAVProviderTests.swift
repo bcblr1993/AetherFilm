@@ -1,0 +1,174 @@
+import Foundation
+import Testing
+import FilmDomain
+@testable import FilmSources
+
+@Suite struct WebDAVProviderTests {
+    @Test func propfindDirectoryListingParsesCollectionsVideosSubtitlesAndChineseNames() async throws {
+        let connection = WebDAVConnection(
+            id: UUID(),
+            name: "Alist",
+            host: "nas.local",
+            port: 5244,
+            rootPath: "dav/Movies",
+            username: "viewer",
+            useHTTPS: false
+        )
+        let xml = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <D:multistatus xmlns:D="DAV:">
+          <D:response>
+            <D:href>/dav/Movies/</D:href>
+            <D:propstat>
+              <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/dav/Movies/%E7%A7%91%E5%B9%BB%E5%89%A7%E9%9B%86/</D:href>
+            <D:propstat>
+              <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/dav/Movies/%E6%B5%81%E6%B5%AA%E5%9C%B0%E7%90%832.2023.2160p.DV.HEVC.mkv</D:href>
+            <D:propstat>
+              <D:prop>
+                <D:resourcetype/>
+                <D:getcontentlength>1048576</D:getcontentlength>
+                <D:getlastmodified>Sun, 08 Nov 2026 10:00:00 GMT</D:getlastmodified>
+              </D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/dav/Movies/%E6%B5%81%E6%B5%AA%E5%9C%B0%E7%90%832.2023.2160p.DV.HEVC.zh-Hans.srt</D:href>
+            <D:propstat>
+              <D:prop>
+                <D:resourcetype/>
+                <D:getcontentlength>4096</D:getcontentlength>
+              </D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/dav/Movies/.DS_Store</D:href>
+            <D:propstat>
+              <D:prop><D:resourcetype/><D:getcontentlength>128</D:getcontentlength></D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/dav/Movies/notes.txt</D:href>
+            <D:propstat>
+              <D:prop><D:resourcetype/><D:getcontentlength>64</D:getcontentlength></D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+          </D:response>
+        </D:multistatus>
+        """
+
+        let provider = WebDAVProvider { request in
+            #expect(request.httpMethod == "PROPFIND")
+            #expect(request.value(forHTTPHeaderField: "Depth") == "1")
+            #expect(request.value(forHTTPHeaderField: "Authorization")?.hasPrefix("Basic ") == true)
+            let response = HTTPURLResponse(
+                url: try #require(request.url),
+                statusCode: 207,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Type": "application/xml"]
+            )!
+            return (Data(xml.utf8), response)
+        }
+
+        let items = try await provider.listWebDAVDirectory(connection, password: "secret-password", path: "")
+        #expect(items.map(\.name) == [
+            "科幻剧集",
+            "流浪地球2.2023.2160p.DV.HEVC.mkv",
+            "流浪地球2.2023.2160p.DV.HEVC.zh-Hans.srt"
+        ])
+        #expect(items[0].isDirectory && items[0].path == "dav/Movies/科幻剧集")
+        #expect(items[1].isVideo && items[1].size == 1_048_576)
+        #expect(items[2].isSubtitle && items[2].size == 4_096)
+    }
+
+    @Test func rangeReadsRootBoundaryAndStreamingServerBridge() async throws {
+        let payload = Data((0..<4096).map { UInt8($0 & 0xff) })
+        let connection = WebDAVConnection(
+            name: "WebDAV NAS",
+            host: "nas.local",
+            port: 5005,
+            rootPath: "dav/Movies",
+            username: "viewer",
+            useHTTPS: false
+        )
+
+        let provider = WebDAVProvider { request in
+            let url = try #require(request.url)
+            if request.httpMethod == "HEAD" {
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Length": "\(payload.count)"]
+                )!
+                return (Data(), response)
+            }
+            if request.httpMethod == "GET" {
+                let rangeHeader = try #require(request.value(forHTTPHeaderField: "Range"))
+                let range = try ByteRange(header: rangeHeader, size: Int64(payload.count))
+                let slice = payload.subdata(in: Int(range.lowerBound)..<(Int(range.upperBound) + 1))
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 206,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Length": "\(slice.count)"]
+                )!
+                return (slice, response)
+            }
+            throw SMBError.invalidResponse
+        }
+
+        await #expect(throws: FilmError.self) {
+            _ = try await provider.webdavFileSize(connection, password: "pw", path: "dav/Other/movie.mkv")
+        }
+
+        let bridged = connection.asSMBConnection
+        let credentials = SMBCredentials(username: connection.username, password: "pw")
+        let size = try await provider.fileSize(bridged, credentials: credentials, path: "dav/Movies/demo.mp4")
+        #expect(size == 4096)
+
+        let server = SMBStreamingServer(
+            provider: provider,
+            connection: bridged,
+            credentials: credentials,
+            path: "dav/Movies/demo.mp4",
+            size: size
+        )
+        let streamURL = try await server.start()
+        defer { Task { await server.stop() } }
+
+        var request = URLRequest(url: streamURL)
+        request.setValue("bytes=100-299", forHTTPHeaderField: "Range")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        let http = try #require(response as? HTTPURLResponse)
+        #expect(http.statusCode == 206)
+        #expect(data == payload.subdata(in: 100..<300))
+    }
+
+    @Test func authenticationAndNotFoundErrorsAreSanitized() async throws {
+        let connection = WebDAVConnection(name: "NAS", host: "nas.local", port: 5005, rootPath: "dav", username: "viewer", useHTTPS: false)
+        let authProvider = WebDAVProvider { request in
+            let response = HTTPURLResponse(url: request.url!, statusCode: 401, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (Data("secret internal token 12345".utf8), response)
+        }
+        do {
+            try await authProvider.testWebDAVConnection(connection, password: "wrong")
+            Issue.record("Expected authenticationFailed")
+        } catch let error as SMBError {
+            #expect(error == .authenticationFailed)
+            #expect(!error.localizedDescription.contains("12345"))
+        }
+    }
+}

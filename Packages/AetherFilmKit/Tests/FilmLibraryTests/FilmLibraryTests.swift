@@ -85,4 +85,41 @@ import FilmDomain
         try await store.save(state)
         #expect(try Data(contentsOf: video) == Data("user video".utf8))
     }
+
+    @Test func webdavFavoritesPlaylistsAndPlaybackPreferencesRoundTripAndDecodeLegacyDefaults() async throws {
+        let url = try location()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = LibraryStore(url: url)
+        var state = try await store.load()
+        #expect(state.webdavConnections.isEmpty)
+        #expect(state.favoriteItemIDs.isEmpty)
+        #expect(state.playlists.isEmpty)
+        #expect(state.sortOrder == .name && state.sortAscending)
+        #expect(state.repeatMode == .playNext)
+        #expect(state.skipInterval == 10)
+        #expect(state.preferredSubtitleLanguage == "zh-Hans")
+
+        let webdav = WebDAVConnection(name: "Alist", host: "nas.local", port: 5244, rootPath: "dav", username: "viewer", useHTTPS: false)
+        let playlist = MediaPlaylist(name: "周末片单", itemIDs: ["local:/a.mkv"])
+        state.webdavConnections = [webdav]
+        state.favoriteItemIDs = ["local:/a.mkv"]
+        state.playlists = [playlist]
+        state.sortOrder = .modifiedDate
+        state.sortAscending = false
+        state.repeatMode = .repeatAll
+        state.skipInterval = 15
+        state.preferredSubtitleLanguage = "en"
+        state.preferredAudioLanguage = "ja"
+        try await store.save(state)
+
+        let restored = try await LibraryStore(url: url).load()
+        #expect(restored.webdavConnections == [webdav])
+        #expect(restored.favoriteItemIDs == ["local:/a.mkv"])
+        #expect(restored.playlists == [playlist])
+        #expect(restored.sortOrder == .modifiedDate && !restored.sortAscending)
+        #expect(restored.repeatMode == .repeatAll)
+        #expect(restored.skipInterval == 15)
+        #expect(restored.preferredSubtitleLanguage == "en")
+        #expect(restored.preferredAudioLanguage == "ja")
+    }
 }

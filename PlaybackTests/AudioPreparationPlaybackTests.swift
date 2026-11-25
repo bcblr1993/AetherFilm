@@ -27,7 +27,7 @@ final class AudioPreparationPlaybackTests: XCTestCase {
                                  "Actual playback requires an initialized application scene.")
         previousKeyWindow = scene.windows.first(where: \.isKeyWindow)
         window = UIWindow(windowScene: scene)
-        window.frame = scene.coordinateSpace.bounds
+        window.frame = scene.effectiveGeometry.coordinateSpace.bounds
         window.rootViewController = UIViewController()
         surface = makeSurface()
         window.makeKeyAndVisible()

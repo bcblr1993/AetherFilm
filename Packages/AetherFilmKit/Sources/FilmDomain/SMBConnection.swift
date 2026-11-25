@@ -60,6 +60,103 @@ public struct SMBCredentials: Sendable {
     }
 }
 
+public struct WebDAVConnection: Identifiable, Codable, Hashable, Sendable {
+    public var id: UUID
+    public var name: String
+    public var host: String
+    public var port: Int
+    public var rootPath: String
+    public var username: String
+    public var useHTTPS: Bool
+
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        host: String,
+        port: Int = 443,
+        rootPath: String = "",
+        username: String = "",
+        useHTTPS: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.host = host
+        self.port = port
+        self.rootPath = rootPath
+        self.username = username
+        self.useHTTPS = useHTTPS
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, host, port, rootPath, username, useHTTPS
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(UUID.self, forKey: .id)
+        name = try values.decode(String.self, forKey: .name)
+        host = try values.decode(String.self, forKey: .host)
+        useHTTPS = try values.decodeIfPresent(Bool.self, forKey: .useHTTPS) ?? true
+        port = try values.decodeIfPresent(Int.self, forKey: .port) ?? (useHTTPS ? 443 : 80)
+        rootPath = try values.decodeIfPresent(String.self, forKey: .rootPath) ?? ""
+        username = try values.decodeIfPresent(String.self, forKey: .username) ?? ""
+    }
+
+    public func validated() throws -> Self {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty,
+              !trimmedHost.contains("/"),
+              !trimmedHost.contains("@"),
+              !trimmedHost.contains(where: { $0.isWhitespace }),
+              (1...65535).contains(port) else {
+            throw FilmError.invalidConnection
+        }
+        let normalizedRoot = try SMBPath.normalized(rootPath)
+        var copy = self
+        copy.host = trimmedHost
+        copy.rootPath = normalizedRoot
+        guard copy.endpoint != nil else { throw FilmError.invalidConnection }
+        return copy
+    }
+
+    public var endpoint: URL? {
+        var components = URLComponents()
+        components.scheme = useHTTPS ? "https" : "http"
+        components.host = host
+        components.port = port
+        let cleanRoot = (try? SMBPath.normalized(rootPath)) ?? ""
+        components.path = cleanRoot.isEmpty ? "" : "/" + cleanRoot
+        return components.url
+    }
+
+    /// Bridges a WebDAV connection to the `SMBConnection` value representation used by `SMBStreamingServer`.
+    public var asSMBConnection: SMBConnection {
+        SMBConnection(
+            id: id,
+            name: name,
+            host: host,
+            port: port,
+            share: useHTTPS ? "webdavs" : "webdav",
+            rootPath: rootPath,
+            username: username,
+            domain: "",
+            requireEncryption: useHTTPS
+        )
+    }
+
+    public static func fromSMBBridge(_ connection: SMBConnection) -> WebDAVConnection {
+        WebDAVConnection(
+            id: connection.id,
+            name: connection.name,
+            host: connection.host,
+            port: connection.port,
+            rootPath: connection.rootPath,
+            username: connection.username,
+            useHTTPS: connection.requireEncryption || connection.share == "webdavs"
+        )
+    }
+}
+
 public enum SMBPath {
     public static func normalized(_ path: String) throws -> String {
         guard !path.contains("\0"), !path.contains("\\") else { throw FilmError.invalidPath }

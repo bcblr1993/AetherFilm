@@ -34,7 +34,10 @@ public final class FilmPlayer: NSObject {
     public private(set) var chapters: [PlayerChapter] = []
     public private(set) var subtitleDelay: Double = 0
     public private(set) var subtitleScale: Float = 1
+    public private(set) var audioDelay: Double = 0
+    public private(set) var isMuted = false
     public private(set) var fillsScreen = false
+    public private(set) var aspectMode: VideoAspectMode = .fit
 
     @ObservationIgnored public var onProgress: (@MainActor (Double, Double, Bool) -> Void)?
     @ObservationIgnored public var onPlaybackSessionStarted: (@MainActor () -> Void)?
@@ -347,6 +350,31 @@ public final class FilmPlayer: NSObject {
         guard newVolume.isFinite else { return }
         volume = min(1, max(0, newVolume))
         engine?.audio?.volume = Int32((volume * 100).rounded())
+        if volume > 0 && isMuted {
+            setMuted(false)
+        }
+    }
+
+    public func setMuted(_ muted: Bool) {
+        isMuted = muted
+        engine?.audio?.isMuted = muted
+    }
+
+    public func toggleMute() {
+        setMuted(!isMuted)
+    }
+
+    public func setAudioDelay(_ seconds: Double) {
+        guard seconds.isFinite else { return }
+        audioDelay = min(60, max(-60, seconds))
+        engine?.currentAudioPlaybackDelay = Int(audioDelay * 1_000_000)
+    }
+
+    public var currentChapterID: Int? {
+        if let backendID = backendChapterID, chapters.contains(where: { $0.id == backendID }) {
+            return backendID
+        }
+        return chapters.last(where: { ($0.time ?? 0) <= position + 0.5 })?.id ?? chapters.first?.id
     }
 
     public func selectChapter(_ id: Int) {
@@ -356,6 +384,34 @@ public final class FilmPlayer: NSObject {
         // paused. Queue a seek to the chapter's real timestamp and update the
         // observable position before playback resumes.
         if let time = chapter.time { seek(time) }
+    }
+
+    public func nextChapter() {
+        guard !chapters.isEmpty else { return }
+        if let currentID = currentChapterID,
+           let idx = chapters.firstIndex(where: { $0.id == currentID }),
+           idx + 1 < chapters.count {
+            selectChapter(chapters[idx + 1].id)
+        }
+    }
+
+    public func previousChapter() {
+        guard !chapters.isEmpty else { return }
+        if let currentID = currentChapterID,
+           let idx = chapters.firstIndex(where: { $0.id == currentID }) {
+            if let currentStart = chapters[idx].time, position - currentStart > 3 {
+                selectChapter(chapters[idx].id)
+            } else if idx > 0 {
+                selectChapter(chapters[idx - 1].id)
+            } else {
+                selectChapter(chapters[0].id)
+            }
+        }
+    }
+
+    public func skipIntro(seconds: Double = 85) {
+        guard seconds.isFinite, seconds > 0 else { return }
+        seek(position + seconds)
     }
 
     public func selectAudio(_ id: String) {
@@ -436,8 +492,31 @@ public final class FilmPlayer: NSObject {
     }
 
     public func setVideoFill(_ fills: Bool) {
-        fillsScreen = fills
-        engine?.videoFitMode = fills ? .larger : .smaller
+        setAspectMode(fills ? .fill : .fit)
+    }
+
+    public func setAspectMode(_ mode: VideoAspectMode) {
+        aspectMode = mode
+        fillsScreen = (mode == .fill)
+        applyVideoGeometry()
+    }
+
+    private func applyVideoGeometry() {
+        guard let engine else { return }
+        switch aspectMode {
+        case .fit:
+            engine.videoAspectRatio = nil
+            engine.videoFitMode = .smaller
+        case .fill:
+            engine.videoAspectRatio = nil
+            engine.videoFitMode = .larger
+        case .stretch:
+            engine.videoAspectRatio = nil
+            engine.videoFitMode = .width
+        case .ratio16x9, .ratio4x3, .ratio21x9:
+            engine.videoFitMode = .smaller
+            engine.videoAspectRatio = aspectMode.vlcAspectRatio
+        }
     }
 
     /// Language codes are settings for the next film; manual track selection
@@ -587,9 +666,11 @@ public final class FilmPlayer: NSObject {
         guard let engine else { return }
         engine.rate = rate
         engine.audio?.volume = Int32((volume * 100).rounded())
+        engine.audio?.isMuted = isMuted
+        engine.currentAudioPlaybackDelay = Int(audioDelay * 1_000_000)
         engine.currentVideoSubTitleDelay = Int(subtitleDelay * 1_000_000)
         engine.currentSubTitleFontScale = subtitleScale
-        engine.videoFitMode = fillsScreen ? .larger : .smaller
+        applyVideoGeometry()
         #if os(iOS)
         requestAudioActivation(for: engine)
         #else
