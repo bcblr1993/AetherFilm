@@ -496,11 +496,7 @@ struct WebDAVConnectionDraft: Sendable {
             requireEncryption: draft.requireEncryption
         )
         let creds = SMBCredentials(username: draft.username, password: draft.password, domain: draft.domain)
-        if let provider = smb as? SMBProvider {
-            let shares: [SMBShare] = try await provider.listShares(probe, credentials: creds)
-            return shares.map(\.name)
-        }
-        return try await smb.listShares(probe, credentials: creds)
+        return try await smb.listShares(probe, credentials: creds).map(\.name)
     }
 
     func addSMB(_ draft: SMBConnectionDraft) async throws {
