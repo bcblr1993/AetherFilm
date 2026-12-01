@@ -23,6 +23,7 @@ public struct LibrarySnapshot: Codable, Sendable {
     public var nasBrowse: [String: NASBrowseState] = [:]
     public var favoriteItemIDs: [String] = []
     public var playlists: [MediaPlaylist] = []
+    public var savedItems: [String: MediaItem] = [:]
     public var sortOrder: MediaSortOrder = .name
     public var sortAscending: Bool = true
     public var automaticallyPlayNext = true
@@ -34,7 +35,7 @@ public struct LibrarySnapshot: Codable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case schema, localItems, recentItems, connections, webdavConnections, progress, nasBrowse
-        case favoriteItemIDs, playlists, sortOrder, sortAscending, automaticallyPlayNext
+        case favoriteItemIDs, playlists, savedItems, sortOrder, sortAscending, automaticallyPlayNext
         case repeatMode, skipInterval, preferredSubtitleLanguage, preferredAudioLanguage
     }
 
@@ -49,6 +50,7 @@ public struct LibrarySnapshot: Codable, Sendable {
         nasBrowse = try values.decodeIfPresent([String: NASBrowseState].self, forKey: .nasBrowse) ?? [:]
         favoriteItemIDs = try values.decodeIfPresent([String].self, forKey: .favoriteItemIDs) ?? []
         playlists = try values.decodeIfPresent([MediaPlaylist].self, forKey: .playlists) ?? []
+        savedItems = try values.decodeIfPresent([String: MediaItem].self, forKey: .savedItems) ?? [:]
         sortOrder = try values.decodeIfPresent(MediaSortOrder.self, forKey: .sortOrder) ?? .name
         sortAscending = try values.decodeIfPresent(Bool.self, forKey: .sortAscending) ?? true
         let autoPlay = try values.decodeIfPresent(Bool.self, forKey: .automaticallyPlayNext) ?? true

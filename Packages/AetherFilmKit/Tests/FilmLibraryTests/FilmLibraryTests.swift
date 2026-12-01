@@ -44,7 +44,25 @@ import FilmDomain
         try Data(#"{"schema":1,"localItems":[],"recentItems":[],"connections":[],"progress":{}}"#.utf8).write(to: url)
         let restored = try await LibraryStore(url: url).load()
         #expect(restored.nasBrowse.isEmpty)
+        #expect(restored.savedItems.isEmpty)
         #expect(restored.automaticallyPlayNext)
+    }
+
+    @Test func savedItemsRoundTripPreservesRemoteMetadataIndependently() async throws {
+        let url = try location()
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let store = LibraryStore(url: url)
+        var state = try await store.load()
+        let nasID = UUID()
+        let nasMovie = MediaItem(name: "1917.2019.1080p.mkv", path: "Movies/1917.2019.1080p.mkv", sourceID: nasID, size: 4_000_000_000)
+        state.favoriteItemIDs = [nasMovie.id]
+        state.savedItems[nasMovie.id] = nasMovie
+        try await store.save(state)
+
+        let restored = try await LibraryStore(url: url).load()
+        #expect(restored.schema == 1)
+        #expect(restored.savedItems[nasMovie.id] == nasMovie)
+        #expect(restored.recentItems.isEmpty)
     }
 
     @Test func browsingAndAutoplayPreferencesSurviveReopening() async throws {

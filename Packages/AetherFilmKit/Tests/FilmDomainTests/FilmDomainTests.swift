@@ -134,6 +134,51 @@ import Testing
         #expect(chineseEpisode.metadata.audioCodec == "DTS-HD")
     }
 
+    @Test func smartMetadataHandlesNumericMovieTitlesLeadingGroupsAndTrailingSeparators() {
+        let warFilm = MediaItem(name: "[SubGroup].1917.2019.1080p.mkv", path: "Movies/[SubGroup].1917.2019.1080p.mkv")
+        #expect(warFilm.metadata.cleanTitle == "1917")
+        #expect(warFilm.metadata.year == 2019)
+        #expect(warFilm.metadata.resolution == "1080p")
+
+        let wongKarWai = MediaItem(name: "2046.2004.1080p.mkv", path: "Movies/2046.2004.1080p.mkv")
+        #expect(wongKarWai.metadata.cleanTitle == "2046")
+        #expect(wongKarWai.metadata.year == 2004)
+
+        let bladeRunner = MediaItem(name: "Blade.Runner.2049.2017.2160p.mkv", path: "Movies/Blade.Runner.2049.2017.2160p.mkv")
+        #expect(bladeRunner.metadata.cleanTitle == "Blade Runner 2049")
+        #expect(bladeRunner.metadata.year == 2017)
+
+        let dashShow = MediaItem(name: "Show - S01E05.mkv", path: "TV/Show - S01E05.mkv")
+        #expect(dashShow.metadata.cleanTitle == "Show")
+        #expect(dashShow.metadata.season == 1 && dashShow.metadata.episode == 5)
+
+        let hyphenMovie = MediaItem(name: "Spider-Man.2002.1080p.mkv", path: "Movies/Spider-Man.2002.1080p.mkv")
+        #expect(hyphenMovie.metadata.cleanTitle == "Spider-Man")
+        #expect(hyphenMovie.metadata.year == 2002)
+    }
+
+    @Test func smartSubtitleMatchingSupportsCommaSeparatedLanguagePreferences() {
+        let video = MediaItem(name: "Movie.2024.mkv", path: "Movie.2024.mkv")
+        let exact = MediaItem(name: "Movie.2024.srt", path: "Movie.2024.srt")
+        let eng = MediaItem(name: "Movie.2024.eng.srt", path: "Movie.2024.eng.srt")
+        let chi = MediaItem(name: "Movie.2024.chi.srt", path: "Movie.2024.chi.srt")
+        let zhHans = MediaItem(name: "Movie.2024.zh-Hans.ass", path: "Movie.2024.zh-Hans.ass")
+
+        let preferEnglish = MediaFormats.matchingSubtitles(
+            for: video,
+            in: [exact, chi, zhHans, eng],
+            preferredLanguage: "en,eng"
+        )
+        #expect(preferEnglish.first?.name == "Movie.2024.eng.srt")
+
+        let preferChineseList = MediaFormats.matchingSubtitles(
+            for: video,
+            in: [exact, eng, chi, zhHans],
+            preferredLanguage: "zh,zho,chi"
+        )
+        #expect(preferChineseList.prefix(2).map(\.name) == ["Movie.2024.chi.srt", "Movie.2024.zh-Hans.ass"])
+    }
+
     @Test func smartSubtitleMatchingFindsLanguageSuffixedSidecarsWithoutCrossEpisodeCollisions() {
         let ep1 = MediaItem(name: "Show.S01E01.mkv", path: "Show/Show.S01E01.mkv")
         let exact = MediaItem(name: "Show.S01E01.srt", path: "Show/Show.S01E01.srt")

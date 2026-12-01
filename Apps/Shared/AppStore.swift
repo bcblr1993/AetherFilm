@@ -75,10 +75,10 @@ struct WebDAVConnectionDraft: Sendable {
     var replayTrigger = UUID()
     private(set) var playbackErrorMessage: String?
 
-    @ObservationIgnored private let library: LibraryStore
-    @ObservationIgnored private let smb: any SMBFileProviding
-    @ObservationIgnored private let webdav: any WebDAVFileProviding
-    @ObservationIgnored private let credentialsReader: (@MainActor (SMBConnection) throws -> SMBCredentials)?
+    @ObservationIgnored let library: LibraryStore
+    @ObservationIgnored let smb: any SMBFileProviding
+    @ObservationIgnored let webdav: any WebDAVFileProviding
+    @ObservationIgnored let credentialsReader: (@MainActor (SMBConnection) throws -> SMBCredentials)?
     @ObservationIgnored private var browseGeneration = UUID()
     @ObservationIgnored private var stream: SMBStreamingServer?
     @ObservationIgnored private var activeAccess: URL?
@@ -159,13 +159,13 @@ struct WebDAVConnectionDraft: Sendable {
     var favoriteItems: [MediaItem] {
         let favSet = Set(snapshot.favoriteItemIDs)
         guard !favSet.isEmpty else { return [] }
-        let all = snapshot.localItems + snapshot.recentItems + directoryItems
+        let all = snapshot.localItems + Array(snapshot.savedItems.values) + snapshot.recentItems + directoryItems
         var seen = Set<String>()
         let matched = all.filter { $0.isVideo && favSet.contains($0.id) && seen.insert($0.id).inserted }
         return MediaFormats.sorted(matched, by: snapshot.sortOrder, ascending: snapshot.sortAscending)
     }
     func items(for playlist: MediaPlaylist) -> [MediaItem] {
-        let all = snapshot.localItems + snapshot.recentItems + directoryItems
+        let all = snapshot.localItems + Array(snapshot.savedItems.values) + snapshot.recentItems + directoryItems
         var lookup: [String: MediaItem] = [:]
         for item in all where item.isVideo && lookup[item.id] == nil {
             lookup[item.id] = item
@@ -238,12 +238,10 @@ struct WebDAVConnectionDraft: Sendable {
         let before = snapshot
         if let index = snapshot.favoriteItemIDs.firstIndex(of: item.id) {
             snapshot.favoriteItemIDs.remove(at: index)
+            pruneSavedItemIfUnreferenced(item.id)
         } else {
             snapshot.favoriteItemIDs.append(item.id)
-            if !snapshot.localItems.contains(where: { $0.id == item.id }),
-               !snapshot.recentItems.contains(where: { $0.id == item.id }) {
-                snapshot.recentItems.insert(item, at: 0)
-            }
+            snapshot.savedItems[item.id] = item
         }
         do { try await persist() }
         catch { snapshot = before; errorMessage = error.localizedDescription }
@@ -268,15 +266,19 @@ struct WebDAVConnectionDraft: Sendable {
     }
 
     func deletePlaylist(_ id: UUID) async {
-        let before = snapshot.playlists
+        let before = snapshot
+        let removedIDs = snapshot.playlists.first(where: { $0.id == id })?.itemIDs ?? []
         snapshot.playlists.removeAll { $0.id == id }
+        for itemID in removedIDs {
+            pruneSavedItemIfUnreferenced(itemID)
+        }
         do {
             try await persist()
             if case .playlist(id) = section {
                 await select(.local)
             }
         } catch {
-            snapshot.playlists = before
+            snapshot = before
             errorMessage = error.localizedDescription
         }
     }
@@ -285,20 +287,26 @@ struct WebDAVConnectionDraft: Sendable {
         guard let idx = snapshot.playlists.firstIndex(where: { $0.id == playlistID }) else { return }
         let before = snapshot
         snapshot.playlists[idx] = snapshot.playlists[idx].adding(item.id)
-        if !snapshot.localItems.contains(where: { $0.id == item.id }),
-           !snapshot.recentItems.contains(where: { $0.id == item.id }) {
-            snapshot.recentItems.insert(item, at: 0)
-        }
+        snapshot.savedItems[item.id] = item
         do { try await persist() }
         catch { snapshot = before; errorMessage = error.localizedDescription }
     }
 
     func removeItem(_ item: MediaItem, fromPlaylist playlistID: UUID) async {
         guard let idx = snapshot.playlists.firstIndex(where: { $0.id == playlistID }) else { return }
-        let before = snapshot.playlists
+        let before = snapshot
         snapshot.playlists[idx] = snapshot.playlists[idx].removing(item.id)
+        pruneSavedItemIfUnreferenced(item.id)
         do { try await persist() }
-        catch { snapshot.playlists = before; errorMessage = error.localizedDescription }
+        catch { snapshot = before; errorMessage = error.localizedDescription }
+    }
+
+    private func pruneSavedItemIfUnreferenced(_ itemID: String) {
+        let isFav = snapshot.favoriteItemIDs.contains(itemID)
+        let inPlaylist = snapshot.playlists.contains { $0.itemIDs.contains(itemID) }
+        if !isFav && !inPlaylist {
+            snapshot.savedItems.removeValue(forKey: itemID)
+        }
     }
 
     func setSortOrder(_ order: MediaSortOrder, ascending: Bool? = nil) async {
@@ -353,6 +361,48 @@ struct WebDAVConnectionDraft: Sendable {
         snapshot.skipInterval = seconds
         do { try await persist() }
         catch { snapshot.skipInterval = previous; errorMessage = error.localizedDescription }
+    }
+
+    var vlcPreferredAudioLanguage: String? {
+        Self.vlcLanguageList(for: snapshot.preferredAudioLanguage)
+    }
+
+    var vlcPreferredSubtitleLanguage: String? {
+        Self.vlcLanguageList(for: snapshot.preferredSubtitleLanguage)
+    }
+
+    static func vlcLanguageList(for preference: String) -> String? {
+        let trimmed = preference.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower == "auto" || lower == "default" || lower == "none" || lower == "off" {
+            return nil
+        }
+        if lower.contains(",") {
+            return lower
+        }
+        switch lower {
+        case "zh", "zh-hans", "zh-hant", "zh-cn", "zh-tw", "zh-hk", "chs", "cht", "chi", "zho":
+            return "zh,zho,chi"
+        case "en", "en-us", "en-gb", "eng":
+            return "en,eng"
+        case "ja", "ja-jp", "jpn":
+            return "ja,jpn"
+        case "ko", "ko-kr", "kor":
+            return "ko,kor"
+        case "fr", "fr-fr", "fra", "fre":
+            return "fr,fra,fre"
+        case "de", "de-de", "deu", "ger":
+            return "de,deu,ger"
+        case "es", "es-es", "spa":
+            return "es,spa"
+        case "ru", "ru-ru", "rus":
+            return "ru,rus"
+        case "yue", "zh-yue":
+            return "yue,zh,zho,chi"
+        default:
+            return lower
+        }
     }
 
     func setPreferredLanguages(audio: String, subtitle: String) async {
@@ -698,15 +748,35 @@ struct WebDAVConnectionDraft: Sendable {
     func subtitleCandidates(for item: MediaItem) async throws -> [MediaItem] {
         let allSubtitles: [MediaItem]
         if let sourceID = item.sourceID {
-            let path = (item.path as NSString).deletingLastPathComponent
-            if let connection = connections.first(where: { $0.id == sourceID }) {
-                allSubtitles = try await smb.listDirectory(connection, credentials: credentials(for: connection), path: path).filter(\.isSubtitle)
+            let parentPath = (item.path as NSString).deletingLastPathComponent
+            let normalizedParent = (try? SMBPath.normalized(parentPath)) ?? parentPath
+            let baseEntries: [MediaItem]
+            if activeRemoteSource?.id == sourceID, currentPath == normalizedParent, !directoryItems.isEmpty {
+                baseEntries = directoryItems
+            } else if let connection = connections.first(where: { $0.id == sourceID }) {
+                baseEntries = try await smb.listDirectory(connection, credentials: credentials(for: connection), path: normalizedParent)
             } else if let dav = webdavConnections.first(where: { $0.id == sourceID }) {
                 let creds = try credentials(for: dav.asSMBConnection)
-                allSubtitles = try await webdav.listWebDAVDirectory(dav, password: creds.password, path: path).filter(\.isSubtitle)
+                baseEntries = try await webdav.listWebDAVDirectory(dav, password: creds.password, path: normalizedParent)
             } else {
                 throw FilmError.missingSource
             }
+
+            var collected = baseEntries.filter(\.isSubtitle)
+            let subtitleFolderNames: Set<String> = ["subs", "subtitles", "字幕"]
+            let childFolders = baseEntries.filter { $0.isDirectory && subtitleFolderNames.contains($0.name.lowercased()) }
+            for folder in childFolders {
+                if let connection = connections.first(where: { $0.id == sourceID }),
+                   let creds = try? credentials(for: connection),
+                   let childEntries = try? await smb.listDirectory(connection, credentials: creds, path: folder.path) {
+                    collected.append(contentsOf: childEntries.filter(\.isSubtitle))
+                } else if let dav = webdavConnections.first(where: { $0.id == sourceID }),
+                          let creds = try? credentials(for: dav.asSMBConnection),
+                          let childEntries = try? await webdav.listWebDAVDirectory(dav, password: creds.password, path: folder.path) {
+                    collected.append(contentsOf: childEntries.filter(\.isSubtitle))
+                }
+            }
+            allSubtitles = collected
         } else {
             allSubtitles = snapshot.localItems.filter(\.isSubtitle)
         }
@@ -723,6 +793,19 @@ struct WebDAVConnectionDraft: Sendable {
             in: candidates,
             preferredLanguage: snapshot.preferredSubtitleLanguage
         ).first
+    }
+
+    private var subtitleCacheDirectory: URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+            .appendingPathComponent("AetherFilm/Subtitles")
+    }
+
+    func normalizedLocalSubtitleURL(for sourceURL: URL) throws -> URL {
+        let hasAccess = sourceURL.startAccessingSecurityScopedResource()
+        defer { if hasAccess { sourceURL.stopAccessingSecurityScopedResource() } }
+        let normalizedURL = try SubtitleNormalizer.writeUTF8Copy(fromFile: sourceURL, in: subtitleCacheDirectory)
+        subtitleCacheURLs.append(normalizedURL)
+        return normalizedURL
     }
 
     func subtitleURL(_ subtitle: MediaItem) async throws -> URL {
@@ -746,20 +829,22 @@ struct WebDAVConnectionDraft: Sendable {
             try Task.checkCancellation()
             guard playbackGeneration == generation else { throw CancellationError() }
             guard data.count == size else { throw FilmError.invalidRange }
-            let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!.appendingPathComponent("AetherFilm/Subtitles")
-            try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
-            let url = caches.appendingPathComponent(UUID().uuidString).appendingPathExtension(subtitle.fileExtension)
-            try data.write(to: url, options: .atomic)
+            let url = try SubtitleNormalizer.writeUTF8Copy(
+                from: data,
+                pathExtension: subtitle.fileExtension,
+                in: subtitleCacheDirectory
+            )
             subtitleCacheURLs.append(url)
             return url
         }
+        var localURL = URL(fileURLWithPath: subtitle.path)
         #if os(macOS)
         if let bookmark = subtitle.bookmark {
             var stale = false
-            return try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &stale)
+            localURL = try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope], relativeTo: nil, bookmarkDataIsStale: &stale)
         }
         #endif
-        return URL(fileURLWithPath: subtitle.path)
+        return try normalizedLocalSubtitleURL(for: localURL)
     }
 
     func beginPlaybackSession(for item: MediaItem) -> UUID {
@@ -816,6 +901,34 @@ struct WebDAVConnectionDraft: Sendable {
 
     func flushProgress() async {
         do { try await persist() } catch { errorMessage = error.localizedDescription }
+    }
+
+    var playbackQueue: [MediaItem] { queue }
+
+    func playFromQueue(_ item: MediaItem) async {
+        guard !item.isDirectory else { return }
+        if !queue.contains(where: { $0.id == item.id }) {
+            queue.append(item)
+        }
+        if playingItem?.id == item.id { return }
+        if playingItem != nil {
+            let sessionID = playbackGeneration
+            await flushProgress()
+            guard playbackGeneration == sessionID else { return }
+        }
+        playingItem = item
+        if let source = activeRemoteSource, item.sourceID == source.id {
+            let key = source.id.uuidString
+            var state = snapshot.nasBrowse[key] ?? NASBrowseState(lastPath: currentPath)
+            state.lastItemID = item.id
+            snapshot.nasBrowse[key] = state
+            do { try await persist() } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    func nextUpItem(after item: MediaItem) -> MediaItem? {
+        guard snapshot.automaticallyPlayNext, snapshot.repeatMode != .repeatOne else { return nil }
+        return nextItem(after: item)
     }
 
     func previousItem(before item: MediaItem) -> MediaItem? {
@@ -938,6 +1051,7 @@ struct WebDAVConnectionDraft: Sendable {
     func removeLocalItem(_ item: MediaItem) async {
         snapshot.localItems.removeAll { $0.id == item.id }
         snapshot.favoriteItemIDs.removeAll { $0 == item.id }
+        snapshot.savedItems.removeValue(forKey: item.id)
         for idx in snapshot.playlists.indices {
             snapshot.playlists[idx] = snapshot.playlists[idx].removing(item.id)
         }
@@ -950,11 +1064,20 @@ struct WebDAVConnectionDraft: Sendable {
             if playingItem?.sourceID == connection.id { playingItem = nil; await stopStreaming() }
             snapshot.connections.removeAll { $0.id == connection.id }
             snapshot.nasBrowse.removeValue(forKey: connection.id.uuidString)
-            let sourceItemIDs = Set(snapshot.recentItems.filter { $0.sourceID == connection.id }.map(\.id))
+            let sourceItemIDs = Set(
+                snapshot.recentItems.filter { $0.sourceID == connection.id }.map(\.id)
+                    + snapshot.savedItems.values.filter { $0.sourceID == connection.id }.map(\.id)
+            )
             snapshot.recentItems.removeAll { $0.sourceID == connection.id }
             let sourcePrefix = connection.id.uuidString + ":"
             snapshot.progress = snapshot.progress.filter { !sourceItemIDs.contains($0.key) && !$0.key.hasPrefix(sourcePrefix) }
             snapshot.favoriteItemIDs.removeAll { sourceItemIDs.contains($0) || $0.hasPrefix(sourcePrefix) }
+            snapshot.savedItems = snapshot.savedItems.filter { key, value in
+                value.sourceID != connection.id && !sourceItemIDs.contains(key) && !key.hasPrefix(sourcePrefix)
+            }
+            for idx in snapshot.playlists.indices {
+                snapshot.playlists[idx].itemIDs.removeAll { sourceItemIDs.contains($0) || $0.hasPrefix(sourcePrefix) }
+            }
             do { try await persist() } catch { snapshot = before; throw error }
             try KeychainStore.remove(sourceID: connection.id)
             if let provider = smb as? SMBProvider { await provider.forgetConnection(connection.id) }
@@ -968,11 +1091,20 @@ struct WebDAVConnectionDraft: Sendable {
             if playingItem?.sourceID == connection.id { playingItem = nil; await stopStreaming() }
             snapshot.webdavConnections.removeAll { $0.id == connection.id }
             snapshot.nasBrowse.removeValue(forKey: connection.id.uuidString)
-            let sourceItemIDs = Set(snapshot.recentItems.filter { $0.sourceID == connection.id }.map(\.id))
+            let sourceItemIDs = Set(
+                snapshot.recentItems.filter { $0.sourceID == connection.id }.map(\.id)
+                    + snapshot.savedItems.values.filter { $0.sourceID == connection.id }.map(\.id)
+            )
             snapshot.recentItems.removeAll { $0.sourceID == connection.id }
             let sourcePrefix = connection.id.uuidString + ":"
             snapshot.progress = snapshot.progress.filter { !sourceItemIDs.contains($0.key) && !$0.key.hasPrefix(sourcePrefix) }
             snapshot.favoriteItemIDs.removeAll { sourceItemIDs.contains($0) || $0.hasPrefix(sourcePrefix) }
+            snapshot.savedItems = snapshot.savedItems.filter { key, value in
+                value.sourceID != connection.id && !sourceItemIDs.contains(key) && !key.hasPrefix(sourcePrefix)
+            }
+            for idx in snapshot.playlists.indices {
+                snapshot.playlists[idx].itemIDs.removeAll { sourceItemIDs.contains($0) || $0.hasPrefix(sourcePrefix) }
+            }
             do { try await persist() } catch { snapshot = before; throw error }
             try KeychainStore.remove(sourceID: connection.id)
             if selectedConnection == nil && selectedWebDAVConnection == nil { await select(.local) }
@@ -1011,7 +1143,7 @@ struct WebDAVConnectionDraft: Sendable {
         }
     }
 
-    private func persist() async throws {
+    func persist() async throws {
         try await enqueuePersistence().value
     }
 
@@ -1028,7 +1160,7 @@ struct WebDAVConnectionDraft: Sendable {
         return next
     }
 
-    private func credentials(for connection: SMBConnection) throws -> SMBCredentials {
+    func credentials(for connection: SMBConnection) throws -> SMBCredentials {
         if let credentialsReader { return try credentialsReader(connection) }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--ui-testing"), connection.host == "fixture.invalid" {

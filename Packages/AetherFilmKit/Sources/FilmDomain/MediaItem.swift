@@ -82,9 +82,34 @@ public struct MediaMetadata: Equatable, Hashable, Sendable {
         ].compactMap { $0 }
     }
 
+    private static let leadingBracketGroupRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^(?:(?:\[[^\]]+\]|【[^】]+】)\s*[._\-\s]*)+"#
+    )
+    private static let seRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"^(?:s(\d{1,2})e(\d{1,3})|(\d{1,2})x(\d{1,3})|ep?(\d{1,3}))$"#,
+        options: [.caseInsensitive]
+    )
+    private static let cnRegex: NSRegularExpression? = try? NSRegularExpression(
+        pattern: #"(?:第(\d{1,2})季)?第(\d{1,3})[集话話]"#
+    )
+    private static let techKeywords: Set<String> = [
+        "2160p", "4k", "uhd", "1080p", "1080i", "fhd", "720p", "480p", "576p",
+        "dv", "dovi", "hdr", "hdr10", "hdr10+", "hdr10plus", "hlg",
+        "hevc", "x265", "h265", "avc", "x264", "h264", "av1", "vp9",
+        "atmos", "truehd", "dts", "dts-hd", "dtshd", "ddp", "eac3", "ac3", "aac", "flac",
+        "remux", "bluray", "bdrip", "brrip", "web-dl", "webdl", "webrip", "hdtv"
+    ]
+
     public static func parse(from rawTitle: String) -> MediaMetadata {
-        let lower = rawTitle.lowercased()
-        let tokens = rawTitle
+        let strippedTitle: String = {
+            guard let regex = leadingBracketGroupRegex else { return rawTitle }
+            let range = NSRange(rawTitle.startIndex..<rawTitle.endIndex, in: rawTitle)
+            let candidate = regex.stringByReplacingMatches(in: rawTitle, range: range, withTemplate: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return candidate.isEmpty ? rawTitle : candidate
+        }()
+        let lower = strippedTitle.lowercased()
+        let tokens = strippedTitle
             .replacingOccurrences(of: "_", with: ".")
             .components(separatedBy: CharacterSet(charactersIn: ". []()"))
             .filter { !$0.isEmpty }
@@ -93,10 +118,8 @@ public struct MediaMetadata: Equatable, Hashable, Sendable {
         var season: Int?
         var episode: Int?
         var year: Int?
-        var cutoffTokenIndex: Int?
-
-        let seRegex = try? NSRegularExpression(pattern: #"^(?:s(\d{1,2})e(\d{1,3})|(\d{1,2})x(\d{1,3})|ep?(\d{1,3}))$"#, options: [.caseInsensitive])
-        let cnRegex = try? NSRegularExpression(pattern: #"(?:第(\d{1,2})季)?第(\d{1,3})[集话話]"#)
+        var episodeCutoff: Int?
+        var yearCutoff: Int?
 
         for (index, token) in tokens.enumerated() {
             let nsRange = NSRange(token.startIndex..<token.endIndex, in: token)
@@ -104,14 +127,14 @@ public struct MediaMetadata: Equatable, Hashable, Sendable {
                 if let sRange = Range(match.range(at: 1), in: token), let eRange = Range(match.range(at: 2), in: token) {
                     season = Int(token[sRange])
                     episode = Int(token[eRange])
-                    cutoffTokenIndex = cutoffTokenIndex ?? index
+                    episodeCutoff = episodeCutoff ?? index
                 } else if let sRange = Range(match.range(at: 3), in: token), let eRange = Range(match.range(at: 4), in: token) {
                     season = Int(token[sRange])
                     episode = Int(token[eRange])
-                    cutoffTokenIndex = cutoffTokenIndex ?? index
+                    episodeCutoff = episodeCutoff ?? index
                 } else if let eRange = Range(match.range(at: 5), in: token) {
                     episode = Int(token[eRange])
-                    cutoffTokenIndex = cutoffTokenIndex ?? index
+                    episodeCutoff = episodeCutoff ?? index
                 }
             }
             if episode == nil, let match = cnRegex?.firstMatch(in: token, range: nsRange) {
@@ -120,12 +143,12 @@ public struct MediaMetadata: Equatable, Hashable, Sendable {
                 }
                 if let eRange = Range(match.range(at: 2), in: token) {
                     episode = Int(token[eRange])
-                    cutoffTokenIndex = cutoffTokenIndex ?? index
+                    episodeCutoff = episodeCutoff ?? index
                 }
             }
-            if year == nil, index > 0, token.count == 4, let parsedYear = Int(token), (1900...2099).contains(parsedYear) {
+            if index > 0, token.count == 4, let parsedYear = Int(token), (1900...2099).contains(parsedYear) {
                 year = parsedYear
-                cutoffTokenIndex = cutoffTokenIndex ?? index
+                yearCutoff = index
             }
         }
 
@@ -188,25 +211,28 @@ public struct MediaMetadata: Equatable, Hashable, Sendable {
             return nil
         }()
 
-        if cutoffTokenIndex == nil {
-            let techKeywords: Set<String> = [
-                "2160p", "4k", "uhd", "1080p", "1080i", "fhd", "720p", "480p", "576p",
-                "dv", "dovi", "hdr", "hdr10", "hdr10+", "hdr10plus", "hlg",
-                "hevc", "x265", "h265", "avc", "x264", "h264", "av1", "vp9",
-                "atmos", "truehd", "dts", "dts-hd", "dtshd", "ddp", "eac3", "ac3", "aac", "flac",
-                "remux", "bluray", "bdrip", "brrip", "web-dl", "webdl", "webrip", "hdtv"
-            ]
+        var cutoffTokenIndex: Int?
+        switch (episodeCutoff, yearCutoff) {
+        case let (ep?, yr?):
+            cutoffTokenIndex = min(ep, yr)
+        case let (ep?, nil):
+            cutoffTokenIndex = ep
+        case let (nil, yr?):
+            cutoffTokenIndex = yr
+        case (nil, nil):
             if let firstTech = lowerTokens.firstIndex(where: { techKeywords.contains($0) }), firstTech > 0 {
                 cutoffTokenIndex = firstTech
             }
         }
 
+        let separatorTrimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-_–—:."))
         let cleanTitle: String
         if let cutoff = cutoffTokenIndex, cutoff > 0 {
-            let candidate = tokens[..<cutoff].joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-            cleanTitle = candidate.isEmpty ? rawTitle : candidate
+            let candidate = tokens[..<cutoff].joined(separator: " ").trimmingCharacters(in: separatorTrimSet)
+            cleanTitle = candidate.isEmpty ? strippedTitle : candidate
         } else {
-            cleanTitle = rawTitle
+            let candidate = strippedTitle.trimmingCharacters(in: separatorTrimSet)
+            cleanTitle = candidate.isEmpty ? rawTitle : candidate
         }
 
         return MediaMetadata(
@@ -389,11 +415,18 @@ public enum MediaFormats {
             if subStemLower == videoStemLower { return true }
             return subtitleLanguageTag(for: candidate, video: video) != nil
         }
-        let prefLower = preferredLanguage.lowercased()
-        let wantsChinese = prefLower.hasPrefix("zh") || prefLower.hasPrefix("chi") || prefLower.hasPrefix("chs") || prefLower.hasPrefix("cn")
+        let preferredCodes = preferredLanguage
+            .lowercased()
+            .split(whereSeparator: { $0 == "," || $0 == ";" || $0.isWhitespace })
+            .map(String.init)
+            .filter { !$0.isEmpty }
+        let wantsChinese = preferredCodes.contains { code in
+            code.hasPrefix("zh") || code.hasPrefix("chi") || code.hasPrefix("zho")
+                || code.hasPrefix("chs") || code.hasPrefix("cht") || code == "cn" || code == "sc" || code == "tc"
+        }
         return candidates.sorted { lhs, rhs in
-            let lScore = subtitlePriorityScore(for: lhs, video: video, preferredLower: prefLower, wantsChinese: wantsChinese)
-            let rScore = subtitlePriorityScore(for: rhs, video: video, preferredLower: prefLower, wantsChinese: wantsChinese)
+            let lScore = subtitlePriorityScore(for: lhs, video: video, preferredCodes: preferredCodes, wantsChinese: wantsChinese)
+            let rScore = subtitlePriorityScore(for: rhs, video: video, preferredCodes: preferredCodes, wantsChinese: wantsChinese)
             if lScore != rScore { return lScore > rScore }
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
@@ -402,21 +435,36 @@ public enum MediaFormats {
     private static func subtitlePriorityScore(
         for subtitle: MediaItem,
         video: MediaItem,
-        preferredLower: String,
+        preferredCodes: [String],
         wantsChinese: Bool
     ) -> Int {
         guard let tag = subtitleLanguageTag(for: subtitle, video: video)?.lowercased() else {
             return 50 // Exact filename match
         }
-        if !preferredLower.isEmpty {
-            if tag == preferredLower || tag.hasPrefix(preferredLower) {
+        guard !preferredCodes.isEmpty else { return 10 }
+        let tagTokens = Set(
+            tag.components(separatedBy: CharacterSet(charactersIn: "._- "))
+                .filter { !$0.isEmpty }
+        )
+        for code in preferredCodes {
+            if tag == code || tag.hasPrefix(code + "-") || tag.hasPrefix(code + "_") || tag.hasPrefix(code + ".") {
                 return 100
             }
-            if wantsChinese && (tag.contains("zh") || tag.contains("chs") || tag.contains("cht") || tag.contains("chi") || tag.contains("sc") || tag.contains("tc") || tag.contains("中")) {
+        }
+        for code in preferredCodes where tagTokens.contains(code) {
+            return 95
+        }
+        if wantsChinese {
+            let chineseTokens: Set<String> = ["zh", "zho", "chi", "chs", "cht", "cn", "sc", "tc"]
+            if !tagTokens.isDisjoint(with: chineseTokens)
+                || tag.contains("zh") || tag.contains("chs") || tag.contains("cht")
+                || tag.contains("中") || tag.contains("简") || tag.contains("繁") {
                 return 90
             }
-            let prefPrefix = String(preferredLower.prefix(2))
-            if prefPrefix.count == 2 && (tag == prefPrefix || tag.hasPrefix(prefPrefix + "-") || tag.hasPrefix(prefPrefix + "_")) {
+        }
+        for code in preferredCodes {
+            let prefPrefix = String(code.prefix(2))
+            if prefPrefix.count == 2 && (tag == prefPrefix || tag.hasPrefix(prefPrefix + "-") || tag.hasPrefix(prefPrefix + "_") || tag.hasPrefix(prefPrefix + ".")) {
                 return 85
             }
         }
