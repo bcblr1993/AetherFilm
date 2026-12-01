@@ -463,7 +463,145 @@ import FilmSources
         XCTAssertTrue(player.isMuted)
         player.setMuted(false)
         XCTAssertFalse(player.isMuted)
+
+        // Loading a new media URL must reset sync offsets so delays never bleed across episodes.
+        player.setSubtitleDelay(1.5)
+        player.setAudioDelay(-0.5)
+        XCTAssertEqual(player.subtitleDelay, 1.5, accuracy: 0.001)
+        XCTAssertEqual(player.audioDelay, -0.5, accuracy: 0.001)
+        player.load(url: URL(string: "invalid://not-supported")!)
+        XCTAssertEqual(player.subtitleDelay, 0, accuracy: 0.001)
+        XCTAssertEqual(player.audioDelay, 0, accuracy: 0.001)
     }
+
+    func testClearingProgressPreservesNASFavoritesAndPlaylistsAndSourceRemovalScrubsOrphans() async throws {
+        let source = SMBConnection(name: "NAS", host: "fixture.invalid", share: "Movies")
+        let nasMovie = MediaItem(name: "1917.2019.1080p.mkv", path: "Movies/1917.2019.1080p.mkv", sourceID: source.id)
+        let store = makeStore()
+        await store.load()
+        store.snapshot.connections = [source]
+        store.recordProgress(nasMovie, position: 120, duration: 7200)
+        await store.toggleFavorite(nasMovie)
+        await store.createPlaylist(name: "战争片")
+        let playlist = try XCTUnwrap(store.playlists.first)
+        await store.addItem(nasMovie, toPlaylist: playlist.id)
+
+        // Clearing progress removes recentItems history but MUST keep Favorites & Playlists intact!
+        await store.clearProgress(nasMovie)
+        XCTAssertNil(store.progress(for: nasMovie))
+        XCTAssertEqual(store.favoriteItems.map(\.id), [nasMovie.id])
+        XCTAssertEqual(store.items(for: try XCTUnwrap(store.playlists.first)).map(\.id), [nasMovie.id])
+
+        // Reopen from disk to prove persistence independent of directoryItems/recentItems.
+        let reopened = makeStore()
+        await reopened.load()
+        XCTAssertEqual(reopened.favoriteItems.map(\.id), [nasMovie.id])
+        XCTAssertEqual(reopened.items(for: try XCTUnwrap(reopened.playlists.first)).map(\.id), [nasMovie.id])
+
+        // Removing the NAS source must scrub orphaned IDs from playlists, favorites, and savedItems.
+        await reopened.removeConnection(source)
+        XCTAssertTrue(reopened.favoriteItems.isEmpty)
+        XCTAssertTrue(reopened.snapshot.savedItems.isEmpty)
+        XCTAssertTrue(try XCTUnwrap(reopened.playlists.first).itemIDs.isEmpty)
+    }
+
+    func testPlayFromQueueNextUpAndUnifiedPreferredLanguageVLCMapping() async throws {
+        let store = makeStore()
+        await store.load()
+        let ep1 = MediaItem(name: "Show.S01E01.mkv", path: "/fixture/Show.S01E01.mkv")
+        let ep2 = MediaItem(name: "Show.S01E02.mkv", path: "/fixture/Show.S01E02.mkv")
+        let ep3 = MediaItem(name: "Show.S01E03.mkv", path: "/fixture/Show.S01E03.mkv")
+        store.snapshot.localItems = [ep1, ep2, ep3]
+
+        await store.play(ep1)
+        XCTAssertEqual(store.playbackQueue.map(\.id), [ep1.id, ep2.id, ep3.id])
+        XCTAssertEqual(store.nextUpItem(after: ep1)?.id, ep2.id)
+
+        await store.playFromQueue(ep3)
+        XCTAssertEqual(store.playingItem?.id, ep3.id)
+        XCTAssertEqual(store.playbackQueue.map(\.id), [ep1.id, ep2.id, ep3.id])
+        XCTAssertNil(store.nextUpItem(after: ep3))
+
+        await store.setRepeatMode(.repeatAll)
+        XCTAssertEqual(store.nextUpItem(after: ep3)?.id, ep1.id)
+
+        await store.setRepeatMode(.repeatOne)
+        XCTAssertNil(store.nextUpItem(after: ep1))
+
+        await store.setRepeatMode(.off)
+        XCTAssertNil(store.nextUpItem(after: ep1))
+
+        await store.setPreferredLanguages(audio: "zh-Hans", subtitle: "en")
+        XCTAssertEqual(store.vlcPreferredAudioLanguage, "zh,zho,chi")
+        XCTAssertEqual(store.vlcPreferredSubtitleLanguage, "en,eng")
+
+        await store.setPreferredLanguages(audio: "ja", subtitle: "ko")
+        XCTAssertEqual(store.vlcPreferredAudioLanguage, "ja,jpn")
+        XCTAssertEqual(store.vlcPreferredSubtitleLanguage, "ko,kor")
+
+        await store.setPreferredLanguages(audio: "auto", subtitle: "")
+        XCTAssertNil(store.vlcPreferredAudioLanguage)
+        XCTAssertNil(store.vlcPreferredSubtitleLanguage)
+    }
+
+    func testSubtitleCandidatesReuseCachedDirectoryAndCheckSubsSubfolder() async throws {
+        let provider = CountingSubtitleProvider()
+        let source = SMBConnection(name: "SubNAS", host: "fixture.invalid", share: "Videos")
+        let store = makeStore(smb: provider, credentialsReader: { _ in SMBCredentials(username: "fixture", password: "") })
+        await store.load()
+        store.snapshot.connections = [source]
+        await store.select(.smb(source.id))
+        let callsAfterSelect = await provider.listCalls(for: "")
+        XCTAssertEqual(callsAfterSelect, 1)
+
+        let video = try XCTUnwrap(store.displayItems.first { $0.name == "Show.S01E01.mkv" })
+        let candidates = try await store.subtitleCandidates(for: video)
+        let rootCallsAfterCandidates = await provider.listCalls(for: "")
+        let subsCallsAfterCandidates = await provider.listCalls(for: "Subs")
+        XCTAssertEqual(rootCallsAfterCandidates, 1, "Must reuse cached directoryItems instead of re-listing SMB root.")
+        XCTAssertEqual(subsCallsAfterCandidates, 1, "Should also inspect Subs child folder.")
+        XCTAssertTrue(candidates.contains(where: { $0.name == "Show.S01E01.zh-Hans.srt" }))
+    }
+
+    func testLocalSubtitleURLNormalizesGB18030WithoutMutatingOriginalAndCleansUpOnStop() async throws {
+        let cfEncoding = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
+        let gb18030 = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(cfEncoding))
+        let text = "1\n00:00:01,000 --> 00:00:03,000\n本地 GB18030 字幕测试\n"
+        let gbBytes = try XCTUnwrap(text.data(using: gb18030))
+        let localSubURL = directory.appendingPathComponent("local.chs.srt")
+        try gbBytes.write(to: localSubURL)
+
+        let subItem = MediaItem(name: localSubURL.lastPathComponent, path: localSubURL.path)
+        let store = makeStore()
+        await store.load()
+        let normalizedURL = try await store.subtitleURL(subItem)
+        XCTAssertNotEqual(normalizedURL.standardizedFileURL, localSubURL.standardizedFileURL)
+        XCTAssertEqual(try String(contentsOf: normalizedURL, encoding: .utf8), text)
+        XCTAssertEqual(try Data(contentsOf: localSubURL), gbBytes)
+
+        await store.stopStreaming()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: normalizedURL.path))
+    }
+}
+
+private actor CountingSubtitleProvider: SMBFileProviding {
+    private var counts: [String: Int] = [:]
+    func listCalls(for path: String) -> Int { counts[path, default: 0] }
+    func testConnection(_ connection: SMBConnection, credentials: SMBCredentials) async throws { }
+    func listDirectory(_ connection: SMBConnection, credentials: SMBCredentials, path: String) async throws -> [MediaItem] {
+        counts[path, default: 0] += 1
+        if path == "Subs" {
+            return [
+                MediaItem(name: "Show.S01E01.zh-Hans.srt", path: "Subs/Show.S01E01.zh-Hans.srt", sourceID: connection.id)
+            ]
+        }
+        return [
+            MediaItem(name: "Show.S01E01.mkv", path: "Show.S01E01.mkv", sourceID: connection.id),
+            MediaItem(name: "Subs", path: "Subs", sourceID: connection.id, isDirectory: true)
+        ]
+    }
+    func fileSize(_ connection: SMBConnection, credentials: SMBCredentials, path: String) async throws -> Int64 { 16 }
+    func readFile(_ connection: SMBConnection, credentials: SMBCredentials, path: String, range: Range<Int64>) async throws -> Data { Data() }
 }
 
 private actor MockWebDAVProvider: WebDAVFileProviding {

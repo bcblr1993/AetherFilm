@@ -241,6 +241,8 @@ public final class FilmPlayer: NSObject {
         selectedAudioID = nil
         selectedSubtitleID = nil
         chapters = []
+        subtitleDelay = 0
+        audioDelay = 0
         pendingSeek = startAt.isFinite && startAt > 0 ? startAt : nil
         wantsToPlay = true
         didStart = false
