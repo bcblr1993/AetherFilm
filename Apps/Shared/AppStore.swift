@@ -75,10 +75,10 @@ struct WebDAVConnectionDraft: Sendable {
     var replayTrigger = UUID()
     private(set) var playbackErrorMessage: String?
 
-    @ObservationIgnored private let library: LibraryStore
-    @ObservationIgnored private let smb: any SMBFileProviding
-    @ObservationIgnored private let webdav: any WebDAVFileProviding
-    @ObservationIgnored private let credentialsReader: (@MainActor (SMBConnection) throws -> SMBCredentials)?
+    @ObservationIgnored let library: LibraryStore
+    @ObservationIgnored let smb: any SMBFileProviding
+    @ObservationIgnored let webdav: any WebDAVFileProviding
+    @ObservationIgnored let credentialsReader: (@MainActor (SMBConnection) throws -> SMBCredentials)?
     @ObservationIgnored private var browseGeneration = UUID()
     @ObservationIgnored private var stream: SMBStreamingServer?
     @ObservationIgnored private var activeAccess: URL?
@@ -353,6 +353,48 @@ struct WebDAVConnectionDraft: Sendable {
         snapshot.skipInterval = seconds
         do { try await persist() }
         catch { snapshot.skipInterval = previous; errorMessage = error.localizedDescription }
+    }
+
+    var vlcPreferredAudioLanguage: String? {
+        Self.vlcLanguageList(for: snapshot.preferredAudioLanguage)
+    }
+
+    var vlcPreferredSubtitleLanguage: String? {
+        Self.vlcLanguageList(for: snapshot.preferredSubtitleLanguage)
+    }
+
+    static func vlcLanguageList(for preference: String) -> String? {
+        let trimmed = preference.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        if lower == "auto" || lower == "default" || lower == "none" || lower == "off" {
+            return nil
+        }
+        if lower.contains(",") {
+            return lower
+        }
+        switch lower {
+        case "zh", "zh-hans", "zh-hant", "zh-cn", "zh-tw", "zh-hk", "chs", "cht", "chi", "zho":
+            return "zh,zho,chi"
+        case "en", "en-us", "en-gb", "eng":
+            return "en,eng"
+        case "ja", "ja-jp", "jpn":
+            return "ja,jpn"
+        case "ko", "ko-kr", "kor":
+            return "ko,kor"
+        case "fr", "fr-fr", "fra", "fre":
+            return "fr,fra,fre"
+        case "de", "de-de", "deu", "ger":
+            return "de,deu,ger"
+        case "es", "es-es", "spa":
+            return "es,spa"
+        case "ru", "ru-ru", "rus":
+            return "ru,rus"
+        case "yue", "zh-yue":
+            return "yue,zh,zho,chi"
+        default:
+            return lower
+        }
     }
 
     func setPreferredLanguages(audio: String, subtitle: String) async {
@@ -818,6 +860,34 @@ struct WebDAVConnectionDraft: Sendable {
         do { try await persist() } catch { errorMessage = error.localizedDescription }
     }
 
+    var playbackQueue: [MediaItem] { queue }
+
+    func playFromQueue(_ item: MediaItem) async {
+        guard !item.isDirectory else { return }
+        if !queue.contains(where: { $0.id == item.id }) {
+            queue.append(item)
+        }
+        if playingItem?.id == item.id { return }
+        if playingItem != nil {
+            let sessionID = playbackGeneration
+            await flushProgress()
+            guard playbackGeneration == sessionID else { return }
+        }
+        playingItem = item
+        if let source = activeRemoteSource, item.sourceID == source.id {
+            let key = source.id.uuidString
+            var state = snapshot.nasBrowse[key] ?? NASBrowseState(lastPath: currentPath)
+            state.lastItemID = item.id
+            snapshot.nasBrowse[key] = state
+            do { try await persist() } catch { errorMessage = error.localizedDescription }
+        }
+    }
+
+    func nextUpItem(after item: MediaItem) -> MediaItem? {
+        guard snapshot.automaticallyPlayNext, snapshot.repeatMode != .repeatOne else { return nil }
+        return nextItem(after: item)
+    }
+
     func previousItem(before item: MediaItem) -> MediaItem? {
         guard let index = queue.firstIndex(where: { $0.id == item.id }) else { return nil }
         if index > 0 { return queue[index - 1] }
@@ -1011,7 +1081,7 @@ struct WebDAVConnectionDraft: Sendable {
         }
     }
 
-    private func persist() async throws {
+    func persist() async throws {
         try await enqueuePersistence().value
     }
 
@@ -1028,7 +1098,7 @@ struct WebDAVConnectionDraft: Sendable {
         return next
     }
 
-    private func credentials(for connection: SMBConnection) throws -> SMBCredentials {
+    func credentials(for connection: SMBConnection) throws -> SMBCredentials {
         if let credentialsReader { return try credentialsReader(connection) }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--ui-testing"), connection.host == "fixture.invalid" {
