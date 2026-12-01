@@ -33,20 +33,31 @@ public struct SMBConnection: Identifiable, Codable, Hashable, Sendable {
     }
 
     public func validated() throws -> Self {
-        guard !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              !host.contains("/"), !host.contains("@"), !host.contains(where: { $0.isWhitespace }),
-              (1...65535).contains(port), !share.isEmpty,
-              !share.contains("/"), !share.contains("\\"), share != ".", share != ".." else {
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedShare = share
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty,
+              !trimmedHost.contains("/"), !trimmedHost.contains("@"), !trimmedHost.contains(where: { $0.isWhitespace }),
+              (1...65535).contains(port), !trimmedShare.isEmpty,
+              !trimmedShare.contains("/"), !trimmedShare.contains("\\"), trimmedShare != ".", trimmedShare != ".." else {
             throw FilmError.invalidConnection
         }
-        _ = try SMBPath.normalized(rootPath)
-        guard endpoint != nil else { throw FilmError.invalidConnection }
-        return self
+        let normalizedRoot = try SMBPath.normalized(rootPath.trimmingCharacters(in: .whitespacesAndNewlines))
+        var copy = self
+        copy.host = trimmedHost
+        copy.share = trimmedShare
+        copy.rootPath = normalizedRoot
+        guard copy.endpoint != nil else { throw FilmError.invalidConnection }
+        return copy
     }
 
     public var endpoint: URL? {
         var components = URLComponents()
-        components.scheme = "smb"; components.host = host; components.port = port
+        components.scheme = "smb"
+        components.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        components.port = port == 445 ? nil : port
         return components.url
     }
 }
@@ -111,7 +122,7 @@ public struct WebDAVConnection: Identifiable, Codable, Hashable, Sendable {
               (1...65535).contains(port) else {
             throw FilmError.invalidConnection
         }
-        let normalizedRoot = try SMBPath.normalized(rootPath)
+        let normalizedRoot = try SMBPath.normalized(rootPath.trimmingCharacters(in: .whitespacesAndNewlines))
         var copy = self
         copy.host = trimmedHost
         copy.rootPath = normalizedRoot

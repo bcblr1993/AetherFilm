@@ -171,4 +171,106 @@ import FilmDomain
             #expect(!error.localizedDescription.contains("12345"))
         }
     }
+
+    @Test func propfindPreservesHashAndQuestionMarkFilenamesWithoutTruncation() async throws {
+        let connection = WebDAVConnection(name: "NAS", host: "nas.local", port: 5244, rootPath: "dav/Movies", username: "viewer", useHTTPS: false)
+        let xml = """
+        <?xml version="1.0" encoding="utf-8"?>
+        <D:multistatus xmlns:D="DAV:">
+          <D:response>
+            <D:href>/dav/Movies/Episode #1.mkv</D:href>
+            <D:propstat>
+              <D:prop><D:resourcetype/><D:getcontentlength>2048</D:getcontentlength></D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>http://nas.local:5244/dav/Movies/What? #2.mkv</D:href>
+            <D:propstat>
+              <D:prop><D:resourcetype/><D:getcontentlength>4096</D:getcontentlength></D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+          </D:response>
+          <D:response>
+            <D:href>/dav/Movies/Percent%233%3F.srt</D:href>
+            <D:propstat>
+              <D:prop><D:resourcetype/><D:getcontentlength>128</D:getcontentlength></D:prop>
+              <D:status>HTTP/1.1 200 OK</D:status>
+            </D:propstat>
+          </D:response>
+        </D:multistatus>
+        """
+        let provider = WebDAVProvider { request in
+            let response = HTTPURLResponse(url: try #require(request.url), statusCode: 207, httpVersion: "HTTP/1.1", headerFields: nil)!
+            return (Data(xml.utf8), response)
+        }
+        let items = try await provider.listWebDAVDirectory(connection, password: "pw", path: "")
+        #expect(items.map(\.name) == ["Episode #1.mkv", "Percent#3?.srt", "What? #2.mkv"])
+    }
+
+    @Test func boundedStreamingPrevents200OKOOMAndSupportsDirectWebDAVStreamingServer() async throws {
+        let connection = WebDAVConnection(name: "NAS", host: "nas.local", port: 5244, rootPath: "dav", username: "viewer", useHTTPS: false)
+        let chunksYielded = LockedCounter()
+        let provider = WebDAVProvider(
+            transport: { request in
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                return (Data(), response)
+            },
+            byteStreamTransport: { request in
+                let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+                let stream = AsyncThrowingStream<Data, any Error> { continuation in
+                    let task = Task {
+                        // Simulate a huge 200 OK response yielding 1024-byte chunks forever unless stopped.
+                        for index in 0..<100_000 {
+                            if Task.isCancelled { break }
+                            chunksYielded.increment()
+                            continuation.yield(Data(repeating: UInt8(index & 0xFF), count: 1024))
+                            await Task.yield()
+                        }
+                        continuation.finish()
+                    }
+                    continuation.onTermination = { _ in task.cancel() }
+                }
+                return (stream, response)
+            }
+        )
+
+        // Reading 1000..2500 stops immediately after 3 chunks (3072 bytes) instead of buffering 100MB.
+        let slice = try await provider.readWebDAVFile(connection, password: "pw", path: "dav/huge.mkv", range: 1000..<2500)
+        #expect(slice.count == 1500)
+        #expect(chunksYielded.value < 50)
+
+        // Seeking past maximumReadSize on a 200 OK server fails fast without buffering.
+        await #expect(throws: SMBError.invalidResponse) {
+            _ = try await provider.readWebDAVFile(
+                connection,
+                password: "pw",
+                path: "dav/huge.mkv",
+                range: (WebDAVProvider.maximumReadSize)..<(WebDAVProvider.maximumReadSize + 1024)
+            )
+        }
+
+        // Direct WebDAV initializer on SMBStreamingServer (no asSMBConnection bridge).
+        let server = SMBStreamingServer(
+            provider: provider,
+            connection: connection,
+            password: "pw",
+            path: "dav/huge.mkv",
+            size: 4096
+        )
+        let streamURL = try await server.start()
+        defer { Task { await server.stop() } }
+        var req = URLRequest(url: streamURL)
+        req.setValue("bytes=0-1023", forHTTPHeaderField: "Range")
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        #expect((resp as? HTTPURLResponse)?.statusCode == 206)
+        #expect(data == Data(repeating: 0, count: 1024))
+    }
+}
+
+private final class LockedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func increment() { lock.withLock { count += 1 } }
 }
