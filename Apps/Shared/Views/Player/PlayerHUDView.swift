@@ -208,8 +208,16 @@ struct PlayerBottomHUD: View {
         return AppStore.formatPlaybackTime(player.duration)
     }
 
-    private var usesStackedLayout: Bool {
-        availableWidth < 460
+    private enum ControlsLayoutTier {
+        case stacked
+        case compactRow
+        case centeredRow
+    }
+
+    private var controlsLayoutTier: ControlsLayoutTier {
+        if availableWidth < 500 { return .stacked }
+        if availableWidth < 720 { return .compactRow }
+        return .centeredRow
     }
 
     var body: some View {
@@ -241,7 +249,6 @@ struct PlayerBottomHUD: View {
                     Text(durationLabelText)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
-                        .accessibilityLabel("视频时长")
                         .accessibilityHint("轻点切换剩余时间")
                         .accessibilityIdentifier("player.duration")
                         .onTapGesture {
@@ -251,24 +258,31 @@ struct PlayerBottomHUD: View {
                 }
                 .font(.caption)
 
-                if usesStackedLayout {
-                    VStack(spacing: 4) {
-                        transportCluster
-                        quickPillsCluster
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.white)
-                } else {
-                    ZStack {
-                        transportCluster
-                        HStack {
-                            Spacer(minLength: 0)
+                Group {
+                    switch controlsLayoutTier {
+                    case .stacked:
+                        VStack(spacing: 4) {
+                            transportCluster
                             quickPillsCluster
                         }
+                    case .compactRow:
+                        HStack(spacing: 8) {
+                            transportCluster
+                            Spacer(minLength: 8)
+                            quickPillsCluster
+                        }
+                    case .centeredRow:
+                        ZStack {
+                            transportCluster
+                            HStack {
+                                Spacer(minLength: 0)
+                                quickPillsCluster
+                            }
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(.white)
                 }
+                .buttonStyle(.plain)
+                .foregroundStyle(.white)
             }
             .padding(16)
             .modifier(PlayerGlassSurface(cornerRadius: 24, reduceTransparency: reduceTransparency))

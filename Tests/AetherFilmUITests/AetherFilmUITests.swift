@@ -922,10 +922,15 @@ final class AetherFilmUITests: XCTestCase {
 
         showPlayerControls()
         activate(element("player.options"))
-        XCTAssertTrue(element("player.options.segment").waitForExistence(timeout: 5))
+        let segment = element("player.options.segment")
+        XCTAssertTrue(segment.waitForExistence(timeout: 5))
         XCTAssertTrue(element("player.options.done").exists)
         XCTAssertTrue(element("player.autoNext").exists)
-        XCTAssertTrue(element("player.preferredAudioLanguage").exists)
+        let audioTab = segment.buttons["音轨"].firstMatch
+        if audioTab.waitForExistence(timeout: 2) {
+            activate(audioTab)
+        }
+        XCTAssertTrue(element("player.preferredAudioLanguage").waitForExistence(timeout: 5))
         XCTAssertTrue(element("player.preferredSubtitleLanguage").exists)
         capture("Player segmented inspector")
         activate(element("player.options.done"))
