@@ -16,7 +16,7 @@ import SwiftUI
 
     private var appContent: some View {
         RootView(store: store)
-            .tint(.teal)
+            .tint(AetherTheme.brandAccent)
             .task { await store.load() }
             .onOpenURL { url in Task { await store.importFiles([url]) } }
             #if DEBUG

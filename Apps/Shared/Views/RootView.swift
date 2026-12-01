@@ -11,7 +11,10 @@ struct RootView: View {
     @State private var showingDirectStream = false
     @State private var showingNewPlaylist = false
     @State private var newPlaylistName = ""
+    @State private var playlistToRename: MediaPlaylist?
+    @State private var renamePlaylistName = ""
     @State private var searchQuery = ""
+    @AppStorage("browseLayout") private var browseLayout: MediaBrowseLayout = .list
     @State private var connectionToRemove: SMBConnection?
     @State private var connectionToEdit: SMBConnection?
     @State private var webdavToRemove: WebDAVConnection?
@@ -78,6 +81,19 @@ struct RootView: View {
                     Task { await store.createPlaylist(name: name) }
                 }
             }
+            .alert("重命名播放列表", isPresented: renamingPlaylist, presenting: playlistToRename) { playlist in
+                TextField("播放列表名称", text: $renamePlaylistName)
+                Button("取消", role: .cancel) {
+                    playlistToRename = nil
+                    renamePlaylistName = ""
+                }
+                Button("保存") {
+                    let name = renamePlaylistName
+                    playlistToRename = nil
+                    renamePlaylistName = ""
+                    Task { await store.renamePlaylist(playlist.id, name: name) }
+                }
+            }
             #if os(iOS)
             .fullScreenCover(item: $store.playingItem) { item in
                 PlayerScreen(item: item, store: store)
@@ -121,7 +137,17 @@ struct RootView: View {
                     .navigationBarTitleDisplayMode(.large)
                     .toolbar {
                         ToolbarItem(placement: .topBarLeading) { sourceMenu }
-                        ToolbarItem(placement: .topBarTrailing) { addMenu }
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            Button {
+                                browseLayout = browseLayout.toggled
+                            } label: {
+                                Image(systemName: browseLayout.toggleSymbol)
+                            }
+                            .accessibilityLabel(browseLayout.toggleLabel)
+                            .accessibilityIdentifier("browser.layoutToggle")
+
+                            addMenu
+                        }
                     }
             }
         }
@@ -149,6 +175,15 @@ struct RootView: View {
                 .toolbar {
                     ToolbarItemGroup(placement: .primaryAction) {
                         Button {
+                            browseLayout = browseLayout.toggled
+                        } label: {
+                            Label(browseLayout.toggleLabel, systemImage: browseLayout.toggleSymbol)
+                        }
+                        .help(browseLayout.toggleLabel)
+                        .accessibilityLabel(browseLayout.toggleLabel)
+                        .accessibilityIdentifier("browser.layoutToggle")
+
+                        Button {
                             showingImporter = true
                         } label: {
                             Label("导入视频", systemImage: "plus")
@@ -158,14 +193,28 @@ struct RootView: View {
                         .accessibilityIdentifier("library.import")
                         .keyboardShortcut("o", modifiers: .command)
 
-                        Button {
-                            showingSMBConnection = true
+                        Menu {
+                            Button("连接 SMB", systemImage: "externaldrive.badge.plus") {
+                                showingSMBConnection = true
+                            }
+                            .accessibilityIdentifier("library.connectSMB")
+                            .keyboardShortcut("k", modifiers: .command)
+
+                            Button("连接 WebDAV", systemImage: "globe.badge.chevron.backward") {
+                                showingWebDAVConnection = true
+                            }
+                            .accessibilityIdentifier("library.connectWebDAV")
+
+                            Button("添加网络地址", systemImage: "link.badge.plus") {
+                                showingDirectStream = true
+                            }
+                            .accessibilityIdentifier("library.addDirectStream")
                         } label: {
-                            Label("连接 SMB", systemImage: "externaldrive.badge.plus")
+                            Label("连接 NAS", systemImage: "externaldrive.badge.plus")
                         }
-                        .help("连接 NAS 上的 SMB 共享")
-                        .accessibilityIdentifier("library.connectSMB")
-                        .keyboardShortcut("k", modifiers: .command)
+                        .help("连接 NAS 或添加网络地址")
+                        .accessibilityLabel("连接 NAS")
+                        .accessibilityIdentifier("library.connectNASMenu")
                     }
                 }
         }
@@ -178,9 +227,11 @@ struct RootView: View {
                     .tag(AppSection.local)
                     .accessibilityIdentifier("sidebar.local")
                 Label("继续观看", systemImage: "play.circle")
+                    .badge(store.continueItems.count)
                     .tag(AppSection.continueWatching)
                     .accessibilityIdentifier("sidebar.continue")
                 Label("我的收藏", systemImage: "star")
+                    .badge(store.favoriteItems.count)
                     .tag(AppSection.favorites)
                     .accessibilityIdentifier("sidebar.favorites")
             } header: {
@@ -243,9 +294,15 @@ struct RootView: View {
             Section {
                 ForEach(store.playlists) { playlist in
                     Label(playlist.name, systemImage: "music.note.list")
+                        .badge(playlist.itemIDs.count)
                         .tag(AppSection.playlist(playlist.id))
                         .accessibilityIdentifier("sidebar.playlist." + playlist.id.uuidString)
                         .contextMenu {
+                            Button("重命名播放列表", systemImage: "pencil") {
+                                renamePlaylistName = playlist.name
+                                playlistToRename = playlist
+                            }
+                            .accessibilityIdentifier("sidebar.renamePlaylist")
                             Button("删除播放列表", role: .destructive) {
                                 Task { await store.deletePlaylist(playlist.id) }
                             }
@@ -419,17 +476,27 @@ struct RootView: View {
                 }
             }
 
-            if canGoUp {
-                Button {
-                    let parent = store.currentPath.split(separator: "/").dropLast().joined(separator: "/")
-                    Task { await store.browse(path: parent) }
-                } label: {
-                    Label("上一级", systemImage: "arrow.up")
-                        .font(.subheadline)
-                }
-                .buttonStyle(.glass)
-                .disabled(store.isLoading)
-                .accessibilityIdentifier("browser.up")
+            if store.activeRemoteSource != nil || store.watchFilter != .all {
+                NASBreadcrumbBar(
+                    isRemoteSource: store.activeRemoteSource != nil,
+                    canGoUp: canGoUp,
+                    isLoading: store.isLoading,
+                    currentPath: store.currentPath,
+                    segments: store.nasBreadcrumbSegments,
+                    favoriteDirectories: store.favoriteDirectories,
+                    favoriteLabel: { store.favoriteDirectoryLabel(for: $0) },
+                    watchFilter: store.watchFilter,
+                    onGoUp: {
+                        let parent = store.currentPath.split(separator: "/").dropLast().joined(separator: "/")
+                        Task { await store.browse(path: parent) }
+                    },
+                    onBrowse: { path in
+                        Task { await store.browse(path: path) }
+                    },
+                    onClearFilter: {
+                        store.watchFilter = .all
+                    }
+                )
             }
 
             if store.isImporting && !store.displayItems.isEmpty {
@@ -501,10 +568,38 @@ struct RootView: View {
 
     private var fileList: some View {
         ScrollViewReader { proxy in
+            Group {
+                if browseLayout == .grid {
+                    gridBrowser
+                } else {
+                    listBrowser
+                }
+            }
+            .onAppear { restoreBrowserPosition(using: proxy) }
+            .onChange(of: store.isLoading) { _, loading in
+                if !loading { restoreBrowserPosition(using: proxy) }
+            }
+        }
+    }
+
+    private var listBrowser: some View {
         List {
+            if showsContinueShelf {
+                Section {
+                    ContinueWatchingShelfView(
+                        items: store.continueItems,
+                        progressForItem: { store.progress(for: $0) },
+                        onPlay: { item in Task { await store.play(item) } },
+                        onSeeAll: { select(.continueWatching) }
+                    )
+                    .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+            }
             if !folders.isEmpty {
                 Section {
-                    ForEach(folders) { item in mediaButton(item) }
+                    ForEach(folders) { item in mediaButton(item, asCard: false) }
                 } header: {
                     Text("文件夹")
                         #if os(macOS)
@@ -518,7 +613,7 @@ struct RootView: View {
             }
             if !videos.isEmpty {
                 Section {
-                    ForEach(videos) { item in mediaButton(item) }
+                    ForEach(videos) { item in mediaButton(item, asCard: false) }
                 } header: {
                     Text(store.section == .continueWatching ? "接着看" : "视频")
                         #if os(macOS)
@@ -533,11 +628,52 @@ struct RootView: View {
         }
         .accessibilityIdentifier("browser.list")
         .accessibilityLabel("文件列表")
-        .onAppear { restoreBrowserPosition(using: proxy) }
-        .onChange(of: store.isLoading) { _, loading in
-            if !loading { restoreBrowserPosition(using: proxy) }
+    }
+
+    private var gridBrowser: some View {
+        let columns = [GridItem(.adaptive(minimum: 175, maximum: 230), spacing: 12, alignment: .top)]
+        return ScrollView {
+            LazyVStack(alignment: .leading, spacing: 16) {
+                if showsContinueShelf {
+                    ContinueWatchingShelfView(
+                        items: store.continueItems,
+                        progressForItem: { store.progress(for: $0) },
+                        onPlay: { item in Task { await store.play(item) } },
+                        onSeeAll: { select(.continueWatching) }
+                    )
+                }
+                if !folders.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("文件夹")
+                            .font(.headline)
+                            .foregroundStyle(.secondary)
+                            .accessibilityAddTraits(.isHeader)
+                        LazyVGrid(columns: columns, spacing: 12) {
+                            ForEach(folders) { item in mediaButton(item, asCard: true) }
+                        }
+                    }
+                }
+                if !videos.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(store.section == .continueWatching ? "接着看" : "视频")
+                            .font(.headline)
+                            .foregroundStyle(.secondary)
+                            .accessibilityAddTraits(.isHeader)
+                        LazyVGrid(columns: columns, spacing: 12) {
+                            ForEach(videos) { item in mediaButton(item, asCard: true) }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
         }
-        }
+        .accessibilityIdentifier("browser.list")
+        .accessibilityLabel("文件列表")
+    }
+
+    private var showsContinueShelf: Bool {
+        store.section == .local && !store.continueItems.isEmpty && searchQuery.isEmpty && store.watchFilter == .all
     }
 
     private func restoreBrowserPosition(using proxy: ScrollViewProxy) {
@@ -546,7 +682,7 @@ struct RootView: View {
         proxy.scrollTo(id, anchor: .center)
     }
 
-    private func mediaButton(_ item: MediaItem) -> some View {
+    private func mediaButton(_ item: MediaItem, asCard: Bool) -> some View {
         Button {
             if item.isDirectory {
                 Task { await store.browse(path: item.path) }
@@ -554,7 +690,11 @@ struct RootView: View {
                 Task { await store.play(item) }
             }
         } label: {
-            MediaRowView(item: item, progress: store.progress(for: item), isFavorite: store.isFavorite(item))
+            if asCard {
+                MediaCardView(item: item, progress: store.progress(for: item), isFavorite: store.isFavorite(item))
+            } else {
+                MediaRowView(item: item, progress: store.progress(for: item), isFavorite: store.isFavorite(item))
+            }
         }
         .buttonStyle(.plain)
         .id(item.id)
@@ -618,10 +758,17 @@ struct RootView: View {
         } else {
             switch store.section {
             case .local:
-                StatePlaceholder(title: "从一部视频开始", symbol: "play.rectangle",
-                                 description: "导入本地视频，或连接 NAS 上的 SMB 共享。",
-                                 actionTitle: "导入视频", action: { showingImporter = true },
-                                 identifier: "library.empty")
+                StatePlaceholder(
+                    title: "从一部视频开始",
+                    symbol: "play.rectangle",
+                    description: "导入本地视频，或连接 NAS 上的 SMB / WebDAV 共享。",
+                    actionTitle: "导入视频",
+                    action: { showingImporter = true },
+                    secondaryActionTitle: "连接 NAS",
+                    secondaryAction: { showingSMBConnection = true },
+                    secondaryIdentifier: "library.empty.connectNAS",
+                    identifier: "library.empty"
+                )
             case .continueWatching:
                 StatePlaceholder(title: "还没有观看记录", symbol: "play.circle",
                                  description: "播放过的视频会出现在这里，随时接着看。",
@@ -717,6 +864,10 @@ struct RootView: View {
         Binding(get: { webdavToRemove != nil }, set: { if !$0 { webdavToRemove = nil } })
     }
 
+    private var renamingPlaylist: Binding<Bool> {
+        Binding(get: { playlistToRename != nil }, set: { if !$0 { playlistToRename = nil; renamePlaylistName = "" } })
+    }
+
     private var navigationTitle: String {
         switch store.section {
         case .local: "本地文件"
@@ -789,7 +940,9 @@ struct RootView: View {
     private var filteredItems: [MediaItem] {
         store.displayItems.filter {
             ($0.isDirectory || $0.isVideo)
-                && (searchQuery.isEmpty || $0.name.localizedStandardContains(searchQuery))
+                && (searchQuery.isEmpty
+                    || $0.name.localizedStandardContains(searchQuery)
+                    || $0.metadata.cleanTitle.localizedStandardContains(searchQuery))
         }
     }
 
@@ -834,7 +987,15 @@ struct RootView: View {
     #endif
 
     private static var videoTypes: [UTType] {
-        [.movie, .video, .mpeg4Movie, .quickTimeMovie,
-         UTType(importedAs: "org.matroska.mkv", conformingTo: .movie)]
+        [
+            .movie,
+            .video,
+            .mpeg4Movie,
+            .quickTimeMovie,
+            .avi,
+            .mpeg2TransportStream,
+            UTType(importedAs: "org.matroska.mkv", conformingTo: .movie),
+            UTType(importedAs: "org.webmproject.webm", conformingTo: .movie)
+        ]
     }
 }
