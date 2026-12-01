@@ -12,11 +12,22 @@ enum SMB2GuestShareEnumerator {
         guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)), port > 0, port <= 65535 else {
             throw FilmError.invalidConnection
         }
-        let queue = DispatchQueue(label: "com.aethernative.film.smb2-guest-enum")
-        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
-        defer { connection.cancel() }
+        let boundedTimeout = max(0.5, min(timeout, 10))
+        return try await withTimeout(seconds: boundedTimeout) {
+            do {
+                return try await enumerateOnce(host: host, port: nwPort, username: "guest")
+            } catch let error as SMBError where error == .guestAccessDenied {
+                try Task.checkCancellation()
+                return try await enumerateOnce(host: host, port: nwPort, username: "")
+            }
+        }
+    }
 
-        return try await withTimeout(seconds: max(1, min(timeout, 10))) {
+    private static func enumerateOnce(host: String, port: NWEndpoint.Port, username: String) async throws -> [SMBShare] {
+        let queue = DispatchQueue(label: "com.aethernative.film.smb2-guest-enum")
+        let connection = NWConnection(host: NWEndpoint.Host(host), port: port, using: .tcp)
+        return try await withTaskCancellationHandler {
+            defer { connection.cancel() }
             try await connectTCP(connection, queue: queue)
 
             // 1. SMB2 NEGOTIATE (SMB 2.1 only)
@@ -34,11 +45,15 @@ enum SMB2GuestShareEnumerator {
             }
             let sessionID = ss1Header.sessionID
 
-            // 3. SMB2 SESSION_SETUP Round 2 (NTLMSSP Anonymous/Guest Auth)
+            // 3. SMB2 SESSION_SETUP Round 2 (NTLMSSP Guest / Anonymous Auth)
             if ss1Header.status == SMB2GuestShareWire.statusMoreProcessingRequired {
                 let ss2Resp = try await transactSMB2(
                     connection,
-                    packet: SMB2GuestShareWire.buildSessionSetupGuestAuth(messageID: 2, sessionID: sessionID)
+                    packet: SMB2GuestShareWire.buildSessionSetupGuestAuth(
+                        messageID: 2,
+                        sessionID: sessionID,
+                        username: username
+                    )
                 )
                 let ss2Header = try SMB2GuestShareWire.parseHeader(ss2Resp)
                 guard ss2Header.status == 0 else {
@@ -139,6 +154,8 @@ enum SMB2GuestShareEnumerator {
             _ = try? await transactSMB2(connection, packet: closePacket)
 
             return try SMB2GuestShareWire.parseNetrShareEnumStub(stubPayload)
+        } onCancel: {
+            connection.cancel()
         }
     }
 
@@ -345,17 +362,30 @@ enum SMB2GuestShareWire {
         return buildSessionSetup(messageID: messageID, sessionID: 0, securityBuffer: ntlm)
     }
 
-    static func buildSessionSetupGuestAuth(messageID: UInt64, sessionID: UInt64) -> Data {
-        var ntlm = Data(capacity: 64)
+    static func buildSessionSetupGuestAuth(messageID: UInt64, sessionID: UInt64, username: String = "guest") -> Data {
+        let userBytes = utf16LE(username)
+        let payloadOffset: UInt32 = 64
+        var ntlm = Data(capacity: 64 + userBytes.count)
         ntlm.append(contentsOf: "NTLMSSP\0".utf8)
-        ntlm.appendLE(UInt32(3))             // NTLMSSP_AUTH (anonymous/guest)
-        // 6 empty security buffer descriptors (LM, NT, Domain, User, Workstation, SessionKey)
-        for _ in 0..<6 {
-            ntlm.appendLE(UInt16(0))         // Len
-            ntlm.appendLE(UInt16(0))         // MaxLen
-            ntlm.appendLE(UInt32(64))        // BufferOffset
-        }
+        ntlm.appendLE(UInt32(3))             // NTLMSSP_AUTH (guest / anonymous)
+        // 1. LmChallengeResponse (empty)
+        ntlm.appendLE(UInt16(0)); ntlm.appendLE(UInt16(0)); ntlm.appendLE(payloadOffset)
+        // 2. NtChallengeResponse (empty)
+        ntlm.appendLE(UInt16(0)); ntlm.appendLE(UInt16(0)); ntlm.appendLE(payloadOffset)
+        // 3. DomainName (empty)
+        ntlm.appendLE(UInt16(0)); ntlm.appendLE(UInt16(0)); ntlm.appendLE(payloadOffset)
+        // 4. UserName (UTF-16LE "guest" or empty for anonymous)
+        ntlm.appendLE(UInt16(userBytes.count))
+        ntlm.appendLE(UInt16(userBytes.count))
+        ntlm.appendLE(payloadOffset)
+        // 5. Workstation (empty)
+        let endOffset = payloadOffset + UInt32(userBytes.count)
+        ntlm.appendLE(UInt16(0)); ntlm.appendLE(UInt16(0)); ntlm.appendLE(endOffset)
+        // 6. EncryptedRandomSessionKey (empty)
+        ntlm.appendLE(UInt16(0)); ntlm.appendLE(UInt16(0)); ntlm.appendLE(endOffset)
+        // NegotiateFlags
         ntlm.appendLE(UInt32(0x0000_0205))   // UNICODE | REQUEST_TARGET | NTLM
+        ntlm.append(userBytes)
         return buildSessionSetup(messageID: messageID, sessionID: sessionID, securityBuffer: ntlm)
     }
 

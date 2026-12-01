@@ -414,31 +414,35 @@ public actor SMBProvider: SMBFileProviding {
 
         return await withTaskGroup(of: SMBReachabilityOutcome.self) { group in
             group.addTask {
-                await withCheckedContinuation { continuation in
-                    let gate = ReachabilityGate(continuation)
-                    conn.stateUpdateHandler = { state in
-                        switch state {
-                        case .ready:
-                            gate.finish(.reachable)
-                        case .waiting(let err):
-                            if conn.currentPath?.unsatisfiedReason == .localNetworkDenied {
-                                gate.finish(.localNetworkDenied)
-                            } else if case .posix(let code) = err, code == .ECONNREFUSED {
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { continuation in
+                        let gate = ReachabilityGate(continuation)
+                        conn.stateUpdateHandler = { state in
+                            switch state {
+                            case .ready:
+                                gate.finish(.reachable)
+                            case .waiting(let err):
+                                if conn.currentPath?.unsatisfiedReason == .localNetworkDenied {
+                                    gate.finish(.localNetworkDenied)
+                                } else if case .posix(let code) = err, code == .ECONNREFUSED {
+                                    gate.finish(.unreachable)
+                                }
+                            case .failed:
+                                if conn.currentPath?.unsatisfiedReason == .localNetworkDenied {
+                                    gate.finish(.localNetworkDenied)
+                                } else {
+                                    gate.finish(.unreachable)
+                                }
+                            case .cancelled:
                                 gate.finish(.unreachable)
+                            default:
+                                break
                             }
-                        case .failed:
-                            if conn.currentPath?.unsatisfiedReason == .localNetworkDenied {
-                                gate.finish(.localNetworkDenied)
-                            } else {
-                                gate.finish(.unreachable)
-                            }
-                        case .cancelled:
-                            gate.finish(.unreachable)
-                        default:
-                            break
                         }
+                        conn.start(queue: queue)
                     }
-                    conn.start(queue: queue)
+                } onCancel: {
+                    conn.cancel()
                 }
             }
             group.addTask {

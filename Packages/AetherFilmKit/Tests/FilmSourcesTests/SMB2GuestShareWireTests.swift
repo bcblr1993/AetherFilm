@@ -1,4 +1,5 @@
 import Foundation
+@preconcurrency import Network
 import Testing
 import FilmDomain
 @testable import FilmSources
@@ -82,5 +83,90 @@ import FilmDomain
         #expect(throws: SMBError.self) {
             _ = try SMB2GuestShareWire.parseNetrShareEnumStub(Data([1, 0, 0, 0]))
         }
+    }
+
+    @Test func guestAuthPacketEncodesGuestUsernameAndAnonymousFallback() {
+        let guestPacket = SMB2GuestShareWire.buildSessionSetupGuestAuth(messageID: 2, sessionID: 7, username: "guest")
+        var guestUTF16 = Data()
+        for unit in "guest".utf16 {
+            guestUTF16.append(UInt8(unit & 0xFF))
+            guestUTF16.append(UInt8(unit >> 8))
+        }
+        #expect(guestPacket.range(of: guestUTF16) != nil)
+
+        let anonPacket = SMB2GuestShareWire.buildSessionSetupGuestAuth(messageID: 2, sessionID: 7, username: "")
+        #expect(anonPacket.range(of: guestUTF16) == nil)
+    }
+
+    @Test func enumerateTimesOutPromptlyWhenPeerAcceptsAndNeverReplies() async throws {
+        let params = NWParameters.tcp
+        params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: params, on: .any)
+        let queue = DispatchQueue(label: "com.aethernative.film.test-blackhole")
+        let accepted = AcceptedConnectionsBox()
+        listener.newConnectionHandler = { conn in
+            accepted.append(conn)
+            conn.start(queue: queue)
+        }
+        defer {
+            listener.cancel()
+            accepted.cancelAll()
+        }
+
+        let port: NWEndpoint.Port = try await withCheckedThrowingContinuation { continuation in
+            let gate = PortGate(continuation)
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready:
+                    if let boundPort = listener.port {
+                        gate.resume(.success(boundPort))
+                    }
+                case .failed(let err):
+                    gate.resume(.failure(err))
+                default:
+                    break
+                }
+            }
+            listener.start(queue: queue)
+        }
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        await #expect(throws: SMBError.timedOut) {
+            _ = try await SMB2GuestShareEnumerator.enumerate(
+                host: "127.0.0.1",
+                port: Int(port.rawValue),
+                timeout: 0.6
+            )
+        }
+        let elapsed = start.duration(to: clock.now)
+        #expect(elapsed < .seconds(1.5))
+    }
+}
+
+private final class PortGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<NWEndpoint.Port, any Error>?
+    init(_ continuation: CheckedContinuation<NWEndpoint.Port, any Error>) { self.continuation = continuation }
+    func resume(_ result: Result<NWEndpoint.Port, any Error>) {
+        let cont = lock.withLock { () -> CheckedContinuation<NWEndpoint.Port, any Error>? in
+            defer { self.continuation = nil }
+            return self.continuation
+        }
+        cont?.resume(with: result)
+    }
+}
+
+private final class AcceptedConnectionsBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var connections: [NWConnection] = []
+    func append(_ conn: NWConnection) { lock.withLock { connections.append(conn) } }
+    func cancelAll() {
+        let all = lock.withLock {
+            let copy = connections
+            connections.removeAll()
+            return copy
+        }
+        for c in all { c.cancel() }
     }
 }
