@@ -3,12 +3,16 @@ import FilmDomain
 
 public actor WebDAVProvider: WebDAVFileProviding {
     public typealias Transport = @Sendable (URLRequest) async throws -> (Data, HTTPURLResponse)
+    public typealias ByteStreamTransport = @Sendable (URLRequest) async throws -> (AsyncThrowingStream<Data, any Error>, HTTPURLResponse)
+    public static let maximumReadSize: Int64 = 16 * 1_048_576
 
     private let transport: Transport
+    private let byteStreamTransport: ByteStreamTransport?
 
-    public init(transport: Transport? = nil) {
+    public init(transport: Transport? = nil, byteStreamTransport: ByteStreamTransport? = nil) {
         if let transport {
             self.transport = transport
+            self.byteStreamTransport = byteStreamTransport
         } else {
             let configuration = URLSessionConfiguration.ephemeral
             configuration.timeoutIntervalForRequest = 15
@@ -23,30 +27,68 @@ public actor WebDAVProvider: WebDAVFileProviding {
                         throw SMBError.invalidResponse
                     }
                     return (data, http)
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch let urlError as URLError {
-                    switch urlError.code {
-                    case .cancelled:
-                        throw CancellationError()
-                    case .timedOut:
-                        throw SMBError.timedOut
-                    case .userAuthenticationRequired, .userCancelledAuthentication:
-                        throw SMBError.authenticationFailed
-                    case .fileDoesNotExist:
-                        throw SMBError.notFound
-                    default:
-                        throw SMBError.connectionFailed
-                    }
-                } catch let smbError as SMBError {
-                    throw smbError
-                } catch let filmError as FilmError {
-                    throw filmError
                 } catch {
-                    throw SMBError.connectionFailed
+                    throw Self.mapURLSessionError(error)
+                }
+            }
+            self.byteStreamTransport = byteStreamTransport ?? { request in
+                do {
+                    let (bytes, response) = try await session.bytes(for: request)
+                    guard let http = response as? HTTPURLResponse else {
+                        throw SMBError.invalidResponse
+                    }
+                    let stream = AsyncThrowingStream<Data, any Error> { continuation in
+                        let task = Task {
+                            do {
+                                var chunk = Data()
+                                chunk.reserveCapacity(64 * 1_024)
+                                for try await byte in bytes {
+                                    try Task.checkCancellation()
+                                    chunk.append(byte)
+                                    if chunk.count >= 64 * 1_024 {
+                                        continuation.yield(chunk)
+                                        chunk.removeAll(keepingCapacity: true)
+                                    }
+                                }
+                                if !chunk.isEmpty {
+                                    continuation.yield(chunk)
+                                }
+                                continuation.finish()
+                            } catch {
+                                continuation.finish(throwing: Self.mapURLSessionError(error))
+                            }
+                        }
+                        continuation.onTermination = { _ in
+                            task.cancel()
+                        }
+                    }
+                    return (stream, http)
+                } catch {
+                    throw Self.mapURLSessionError(error)
                 }
             }
         }
+    }
+
+    private static func mapURLSessionError(_ error: any Error) -> any Error {
+        if error is CancellationError { return CancellationError() }
+        if let smbError = error as? SMBError { return smbError }
+        if let filmError = error as? FilmError { return filmError }
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .cancelled:
+                return CancellationError()
+            case .timedOut:
+                return SMBError.timedOut
+            case .userAuthenticationRequired, .userCancelledAuthentication:
+                return SMBError.authenticationFailed
+            case .fileDoesNotExist:
+                return SMBError.notFound
+            default:
+                return SMBError.connectionFailed
+            }
+        }
+        return SMBError.connectionFailed
     }
 
     public func testWebDAVConnection(_ connection: WebDAVConnection, password: String) async throws {
@@ -154,23 +196,90 @@ public actor WebDAVProvider: WebDAVFileProviding {
         let valid = try connection.validated()
         let target = try targetPath(path, root: valid.rootPath)
         guard !target.isEmpty else { throw FilmError.invalidPath }
-        guard range.lowerBound >= 0, !range.isEmpty, range.count <= 16 * 1_048_576 else {
+        let requestedCount = range.upperBound - range.lowerBound
+        guard range.lowerBound >= 0, requestedCount > 0, requestedCount <= Self.maximumReadSize else {
             throw FilmError.invalidRange
         }
         let url = try buildURL(for: valid, path: target, isDirectory: false)
         var request = authorizedRequest(url: url, method: "GET", username: valid.username, password: password)
         request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
+
+        if let byteStreamTransport {
+            return try await readBoundedFromStream(request: request, range: range, streamTransport: byteStreamTransport)
+        }
+
         let (data, response) = try await perform(request)
         if response.statusCode == 206 {
-            guard !data.isEmpty, Int64(data.count) <= Int64(range.count) else {
+            guard !data.isEmpty, Int64(data.count) <= requestedCount else {
                 throw SMBError.invalidResponse
             }
             return data
         } else if response.statusCode == 200 {
+            guard range.upperBound <= Self.maximumReadSize else {
+                throw SMBError.invalidResponse
+            }
             let start = Int(range.lowerBound)
             guard start < data.count else { throw SMBError.invalidResponse }
             let end = min(data.count, Int(range.upperBound))
             return data.subdata(in: start..<end)
+        } else {
+            try validateStatus(response.statusCode, allowed: [200, 206])
+            throw SMBError.invalidResponse
+        }
+    }
+
+    private func readBoundedFromStream(
+        request: URLRequest,
+        range: Range<Int64>,
+        streamTransport: ByteStreamTransport
+    ) async throws -> Data {
+        try Task.checkCancellation()
+        let (stream, response) = try await streamTransport(request)
+        let requestedCount = range.upperBound - range.lowerBound
+
+        if response.statusCode == 206 {
+            var buffer = Data()
+            buffer.reserveCapacity(Int(min(requestedCount, 2 * 1_048_576)))
+            for try await chunk in stream {
+                try Task.checkCancellation()
+                guard Int64(buffer.count) + Int64(chunk.count) <= requestedCount else {
+                    throw SMBError.invalidResponse
+                }
+                buffer.append(chunk)
+                if Int64(buffer.count) == requestedCount {
+                    break
+                }
+            }
+            guard !buffer.isEmpty else { throw SMBError.invalidResponse }
+            return buffer
+        } else if response.statusCode == 200 {
+            // Prevent OOM when a server ignores Range on a multi-GB file:
+            // never skip/read beyond maximumReadSize, and stop immediately once range.upperBound is reached.
+            guard range.upperBound <= Self.maximumReadSize else {
+                throw SMBError.invalidResponse
+            }
+            var buffer = Data()
+            buffer.reserveCapacity(Int(min(requestedCount, 2 * 1_048_576)))
+            var seen: Int64 = 0
+            for try await chunk in stream {
+                try Task.checkCancellation()
+                let chunkStart = seen
+                let chunkEnd = seen + Int64(chunk.count)
+                seen = chunkEnd
+
+                if chunkEnd > range.lowerBound && chunkStart < range.upperBound {
+                    let sliceStart = Int(max(0, range.lowerBound - chunkStart))
+                    let sliceEnd = Int(min(Int64(chunk.count), range.upperBound - chunkStart))
+                    if sliceStart < sliceEnd {
+                        buffer.append(chunk[chunk.index(chunk.startIndex, offsetBy: sliceStart)..<chunk.index(chunk.startIndex, offsetBy: sliceEnd)])
+                    }
+                }
+                if seen >= range.upperBound {
+                    break
+                }
+            }
+            guard !buffer.isEmpty else { throw SMBError.invalidResponse }
+            return buffer
         } else {
             try validateStatus(response.statusCode, allowed: [200, 206])
             throw SMBError.invalidResponse
@@ -267,15 +376,23 @@ public actor WebDAVProvider: WebDAVFileProviding {
 
     private func normalizedRelativePath(fromHref href: String) -> String? {
         let trimmed = href.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rawPath: String
-        if let components = URLComponents(string: trimmed), !components.path.isEmpty {
-            rawPath = components.path
-        } else if let decoded = trimmed.removingPercentEncoding {
-            rawPath = decoded
+        guard !trimmed.isEmpty else { return nil }
+
+        // Extract path without letting URLComponents split unencoded '#' or '?' in filenames.
+        let pathPortion: String
+        if let schemeRange = trimmed.range(of: "://") {
+            let afterScheme = trimmed[schemeRange.upperBound...]
+            if let firstSlash = afterScheme.firstIndex(of: "/") {
+                pathPortion = String(afterScheme[firstSlash...])
+            } else {
+                pathPortion = ""
+            }
         } else {
-            rawPath = trimmed
+            pathPortion = trimmed
         }
-        return try? SMBPath.normalized(rawPath)
+
+        let decoded = pathPortion.removingPercentEncoding ?? pathPortion
+        return try? SMBPath.normalized(decoded)
     }
 }
 

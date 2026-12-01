@@ -2,12 +2,12 @@ import Foundation
 @preconcurrency import Network
 import FilmDomain
 
-/// Bridges authenticated SMB reads to a private loopback HTTP Range stream understood by both playback backends.
+/// Bridges authenticated NAS byte-range reads to a private loopback HTTP Range stream understood by both playback backends.
 public actor SMBStreamingServer {
-    private let provider: any SMBFileProviding
-    private let connection: SMBConnection
-    private let credentials: SMBCredentials
-    private let path: String
+    public static let initialChunkSize: Int64 = 256 * 1_024
+    public static let sustainedChunkSize: Int64 = 2 * 1_024 * 1_024
+
+    private let reader: any ByteRangeReadable
     private let size: Int64
     private let queue = DispatchQueue(label: "com.aethernative.film.smb-stream")
     private let route: String
@@ -49,15 +49,51 @@ public actor SMBStreamingServer {
         readFailureObserver?(error)
     }
 
-    public init(provider: any SMBFileProviding, connection: SMBConnection, credentials: SMBCredentials,
-                path: String, size: Int64, onReadFailure: (@Sendable (SMBError) -> Void)? = nil) {
-        readFailureObserver = onReadFailure
-        self.provider = provider; self.connection = connection; self.credentials = credentials
-        self.path = path; self.size = size
+    public init(
+        reader: any ByteRangeReadable,
+        path: String,
+        size: Int64,
+        onReadFailure: (@Sendable (SMBError) -> Void)? = nil
+    ) {
+        self.readFailureObserver = onReadFailure
+        self.reader = reader
+        self.size = size
         let fileExtension = (path as NSString).pathExtension.lowercased()
         let safeExtension = fileExtension.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
         route = "/" + UUID().uuidString + (safeExtension.isEmpty ? "" : "." + safeExtension)
         mimeType = Self.contentType(for: fileExtension)
+    }
+
+    public init(
+        provider: any SMBFileProviding,
+        connection: SMBConnection,
+        credentials: SMBCredentials,
+        path: String,
+        size: Int64,
+        onReadFailure: (@Sendable (SMBError) -> Void)? = nil
+    ) {
+        self.init(
+            reader: SMBByteRangeReader(provider: provider, connection: connection, credentials: credentials, path: path),
+            path: path,
+            size: size,
+            onReadFailure: onReadFailure
+        )
+    }
+
+    public init(
+        provider: any WebDAVFileProviding,
+        connection: WebDAVConnection,
+        password: String,
+        path: String,
+        size: Int64,
+        onReadFailure: (@Sendable (SMBError) -> Void)? = nil
+    ) {
+        self.init(
+            reader: WebDAVByteRangeReader(provider: provider, connection: connection, password: password, path: path),
+            path: path,
+            size: size,
+            onReadFailure: onReadFailure
+        )
     }
 
     deinit {
@@ -167,11 +203,10 @@ public actor SMBStreamingServer {
             }
         }
         client.start(queue: queue)
-        let provider = self.provider, connection = self.connection, credentials = self.credentials
-        let path = self.path, size = self.size, route = self.route, mimeType = self.mimeType
+        let reader = self.reader
+        let size = self.size, route = self.route, mimeType = self.mimeType
         let task = Task { [weak self] in
-            await Self.serve(client, provider: provider, connection: connection, credentials: credentials,
-                             path: path, size: size, route: route, mimeType: mimeType,
+            await Self.serve(client, reader: reader, size: size, route: route, mimeType: mimeType,
                              onConsumerClosed: { [weak self] in Task { await self?.cancelSession(id) } },
                              onReadFailure: { [weak self] error in
                                  await self?.recordReadFailure(error, requestID: id, generation: generation)
@@ -201,9 +236,8 @@ public actor SMBStreamingServer {
         client.cancel()
     }
 
-    private nonisolated static func serve(_ client: NWConnection, provider: any SMBFileProviding,
-                                         connection: SMBConnection, credentials: SMBCredentials,
-                                         path: String, size: Int64, route: String, mimeType: String,
+    private nonisolated static func serve(_ client: NWConnection, reader: any ByteRangeReadable,
+                                         size: Int64, route: String, mimeType: String,
                                          onConsumerClosed: @escaping @Sendable () -> Void,
                                          onReadFailure: @escaping @Sendable (SMBError) async -> Void) async {
 #if DEBUG
@@ -280,35 +314,72 @@ public actor SMBStreamingServer {
             }
             var offset = range.lowerBound
             let end = range.upperBound + 1
-            while offset < end {
-                try Task.checkCancellation()
-                let chunkEnd = offset + min(512 * 1_024, end - offset)
-                let data: Data
+            var isFirstChunk = true
+            var prefetched: (offset: Int64, task: Task<Data, any Error>)?
+            defer { prefetched?.task.cancel() }
+
+            @Sendable func readBoundedChunk(start: Int64, limit: Int64) async throws -> Data {
+#if DEBUG
+                debugRequest?.record(.readerSubmit, offset: start, count: limit - start)
+#endif
                 do {
+                    let chunk = try await reader.read(range: start..<limit)
 #if DEBUG
-                    debugRequest?.record(.readerSubmit, offset: offset, count: chunkEnd - offset)
+                    debugRequest?.record(.readerComplete, offset: start, count: Int64(chunk.count))
 #endif
-                    data = try await provider.readFile(connection, credentials: credentials, path: path, range: offset..<chunkEnd)
-#if DEBUG
-                    debugRequest?.record(.readerComplete, offset: offset, count: Int64(data.count))
-#endif
-                    guard !data.isEmpty, Int64(data.count) <= chunkEnd - offset else { throw SMBError.invalidResponse }
+                    guard !chunk.isEmpty, Int64(chunk.count) <= limit - start else {
+                        throw SMBError.invalidResponse
+                    }
+                    return chunk
                 } catch {
 #if DEBUG
                     debugRequest?.record(Task.isCancelled || error is CancellationError ? .readerCancelled : .readerFailed,
-                                         offset: offset, count: chunkEnd - offset)
+                                         offset: start, count: limit - start)
 #endif
+                    throw error
+                }
+            }
+
+            while offset < end {
+                try Task.checkCancellation()
+                let targetChunkSize = isFirstChunk ? Self.initialChunkSize : Self.sustainedChunkSize
+                let chunkEnd = offset + min(targetChunkSize, end - offset)
+
+                let data: Data
+                do {
+                    if let pending = prefetched, pending.offset == offset {
+                        prefetched = nil
+                        data = try await pending.task.value
+                    } else {
+                        prefetched?.task.cancel()
+                        prefetched = nil
+                        data = try await readBoundedChunk(start: offset, limit: chunkEnd)
+                    }
+                } catch {
                     if !Task.isCancelled, !(error is CancellationError) {
                         let failure = SMBError.sanitized(error) as? SMBError ?? .invalidResponse
                         await onReadFailure(failure)
                     }
                     throw error
                 }
+
+                isFirstChunk = false
+                let nextOffset = offset + Int64(data.count)
+
+                // Pipeline 1-chunk async read-ahead while draining the current chunk over loopback TCP.
+                if nextOffset < end, !Task.isCancelled {
+                    let nextChunkEnd = nextOffset + min(Self.sustainedChunkSize, end - nextOffset)
+                    let prefetchTask = Task<Data, any Error> {
+                        try await readBoundedChunk(start: nextOffset, limit: nextChunkEnd)
+                    }
+                    prefetched = (offset: nextOffset, task: prefetchTask)
+                }
+
                 try await client.sendHTTP(data)
 #if DEBUG
                 debugRequest?.record(.chunkSendComplete, offset: offset, count: Int64(data.count))
 #endif
-                offset += Int64(data.count)
+                offset = nextOffset
             }
             try? await client.closeOutboundHTTP()
         } catch {

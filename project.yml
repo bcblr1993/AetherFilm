@@ -63,6 +63,7 @@ targets:
             LSItemContentTypes: [public.movie, public.video, org.matroska.mkv, public.avi]
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: 连接你的局域网 NAS，浏览和播放你选择的视频。
         UTImportedTypeDeclarations: &mediaTypes
           - UTTypeIdentifier: org.matroska.mkv
             UTTypeConformsTo: [public.movie]
@@ -139,6 +140,7 @@ targets:
             LSItemContentTypes: [public.movie, public.video, org.matroska.mkv, public.avi]
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: 连接你的局域网 NAS，浏览和播放你选择的视频。
         UTImportedTypeDeclarations: *mediaTypes
     dependencies:
       - package: AetherFilmKit

@@ -61,14 +61,19 @@ struct SMBProviderTests {
             counter.increment()
             return SMBFixtureTransport(bytes: Data([1, 2, 3]))
         })
+        // Separate .metadata (fileSize) and .streaming (readFile) slots: 2 transports for the same connection.
         _ = try await provider.fileSize(connection, credentials: credentials, path: "films/movie.mp4")
-        _ = try await provider.readFile(connection, credentials: credentials, path: "films/movie.mp4", range: 0..<1)
+        _ = try await provider.fileSize(connection, credentials: credentials, path: "films/movie.mp4")
         #expect(counter.value == 1)
-        _ = try await provider.fileSize(connection, credentials: SMBCredentials(username: "viewer", password: "changed"), path: "films/movie.mp4")
+        _ = try await provider.readFile(connection, credentials: credentials, path: "films/movie.mp4", range: 0..<1)
+        _ = try await provider.readFile(connection, credentials: credentials, path: "films/movie.mp4", range: 1..<2)
         #expect(counter.value == 2)
+        // Credential change invalidates all slots for the connection.
+        _ = try await provider.fileSize(connection, credentials: SMBCredentials(username: "viewer", password: "changed"), path: "films/movie.mp4")
+        #expect(counter.value == 3)
         await provider.forgetConnection(connection.id)
         _ = try await provider.fileSize(connection, credentials: credentials, path: "films/movie.mp4")
-        #expect(counter.value == 3)
+        #expect(counter.value == 4)
 
         let failingCounter = SMBFactoryCounter()
         let failing = SMBProvider(transportFactory: { _, _ in
@@ -98,23 +103,104 @@ struct SMBProviderTests {
         #expect(SMBError.sanitized(POSIXError(.ENOENT)) as? SMBError == .notFound)
     }
 
-    @Test func concurrentReadsCannotKeepACancelledSessionCached() async throws {
-        let transport = SMBFixtureTransport(delay: .seconds(20))
+    @Test func cancellingStreamingReadDoesNotEvictHealthyMetadataSession() async throws {
+        let streamTransport = SMBFixtureTransport(delay: .seconds(20))
+        let metadataTransport = SMBFixtureTransport(bytes: Data([1, 2, 3]))
         let counter = SMBFactoryCounter()
-        let provider = SMBProvider(transportFactory: { _, _ in counter.increment(); return transport })
+        let provider = SMBProvider(transportFactory: { _, _ in
+            let idx = counter.incrementAndGet()
+            return idx == 1 ? streamTransport : metadataTransport
+        })
         let reader = Task {
             try await provider.readFile(connection, credentials: credentials, path: "films/movie.mp4", range: 0..<1)
         }
         for _ in 0..<50 {
-            if await !transport.readRanges.isEmpty { break }
+            if await !streamTransport.readRanges.isEmpty { break }
             try await Task.sleep(for: .milliseconds(10))
         }
-        #expect(await !transport.readRanges.isEmpty)
+        #expect(await !streamTransport.readRanges.isEmpty)
         _ = try await provider.fileSize(connection, credentials: credentials, path: "films/movie.mp4")
-        #expect(counter.value == 1)
+        #expect(counter.value == 2)
         reader.cancel()
         await #expect(throws: CancellationError.self) { try await reader.value }
+        // Healthy metadata session is still cached (counter remains 2)
         _ = try await provider.fileSize(connection, credentials: credentials, path: "films/movie.mp4")
+        #expect(counter.value == 2)
+        // Cancelled streaming slot was evicted, so next readFile creates a fresh streaming transport (counter becomes 3)
+        _ = try await provider.readFile(connection, credentials: credentials, path: "films/movie.mp4", range: 0..<1)
+        #expect(counter.value == 3)
+    }
+
+    @Test func ntStatusTokensAndReachabilityProbeDisambiguateErrors() async throws {
+        let logonFailure = NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(ECONNREFUSED),
+            userInfo: [NSLocalizedDescriptionKey: "Session setup failed with STATUS_LOGON_FAILURE"]
+        )
+        #expect(SMBError.sanitized(logonFailure) as? SMBError == .authenticationFailed)
+
+        let badShare = NSError(
+            domain: NSPOSIXErrorDomain,
+            code: Int(ENOENT),
+            userInfo: [NSLocalizedDescriptionKey: "Tree connect failed: STATUS_BAD_NETWORK_NAME"]
+        )
+        #expect(SMBError.sanitized(badShare) as? SMBError == .shareNotFound)
+
+        // Port open + ECONNREFUSED -> authenticationFailed (or guestAccessDenied for guest)
+        let openPortProvider = SMBProvider(
+            transportFactory: { _, _ in SMBFixtureTransport(failure: POSIXError(.ECONNREFUSED)) },
+            reachabilityProbe: { _, _ in .reachable }
+        )
+        await #expect(throws: SMBError.authenticationFailed) {
+            try await openPortProvider.testConnection(connection, credentials: credentials)
+        }
+        await #expect(throws: SMBError.guestAccessDenied) {
+            try await openPortProvider.testConnection(connection, credentials: SMBCredentials(username: "", password: ""))
+        }
+
+        // Local network permission denied
+        let deniedProvider = SMBProvider(
+            transportFactory: { _, _ in SMBFixtureTransport(failure: POSIXError(.EHOSTUNREACH)) },
+            reachabilityProbe: { _, _ in .localNetworkDenied }
+        )
+        await #expect(throws: SMBError.localNetworkPermissionDenied) {
+            try await deniedProvider.testConnection(connection, credentials: credentials)
+        }
+
+        // Port actually unreachable -> connectionFailed
+        let unreachableProvider = SMBProvider(
+            transportFactory: { _, _ in SMBFixtureTransport(failure: POSIXError(.ECONNREFUSED)) },
+            reachabilityProbe: { _, _ in .unreachable }
+        )
+        await #expect(throws: SMBError.connectionFailed) {
+            try await unreachableProvider.testConnection(connection, credentials: credentials)
+        }
+    }
+
+    @Test func twoStageShareDiscoveryFallsBackToSMB21GuestEnumerator() async throws {
+        let provider = SMBProvider(
+            transportFactory: { _, _ in SMBFixtureTransport(failure: POSIXError(.EACCES)) },
+            guestShareEnumerator: { _, _ in
+                [SMBShare(name: "nas", comment: "Pi NAS"), SMBShare(name: "IPC$", comment: "")]
+            }
+        )
+        var endpoint = connection
+        endpoint.share = ""
+        let shares = try await provider.listShares(endpoint, credentials: SMBCredentials(username: "", password: ""))
+        #expect(shares == [SMBShare(name: "nas", comment: "Pi NAS")])
+    }
+
+    @Test func transparentReconnectRetriesOnceOnTransportDrop() async throws {
+        let counter = SMBFactoryCounter()
+        let provider = SMBProvider(transportFactory: { _, _ in
+            let attempt = counter.incrementAndGet()
+            if attempt == 1 {
+                return SMBFixtureTransport(failure: POSIXError(.ENETRESET))
+            }
+            return SMBFixtureTransport(bytes: Data([10, 20, 30]))
+        })
+        let size = try await provider.fileSize(connection, credentials: credentials, path: "films/movie.mp4")
+        #expect(size == 3)
         #expect(counter.value == 2)
     }
 
@@ -154,7 +240,8 @@ actor SMBFixtureTransport: SMBTransport {
     }
     func connect(share: String) async throws { if let failure { throw failure } }
     func listShares() async throws -> [SMBShare] {
-        [SMBShare(name: "Music"), SMBShare(name: "ADMIN$"), SMBShare(name: "Films")]
+        if let failure { throw failure }
+        return [SMBShare(name: "Music"), SMBShare(name: "ADMIN$"), SMBShare(name: "Films")]
     }
     func listDirectory(path: String) async throws -> [SMBEntry] { listedPaths.append(path); return entries }
     func fileSize(path: String) async throws -> Int64 { Int64(bytes.count) }
@@ -171,4 +258,5 @@ private final class SMBFactoryCounter: @unchecked Sendable {
     private var count = 0
     var value: Int { lock.withLock { count } }
     func increment() { lock.withLock { count += 1 } }
+    func incrementAndGet() -> Int { lock.withLock { count += 1; return count } }
 }
