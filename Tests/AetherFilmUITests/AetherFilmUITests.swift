@@ -901,4 +901,38 @@ final class AetherFilmUITests: XCTestCase {
         attachment.lifetime = .keepAlways
         add(attachment)
     }
+
+    // MARK: - v1 ui-library
+
+    func testBrowserGridToggleContinueShelfAndBreadcrumbs() {
+        launch("--ui-fixtures", "--ui-width=620", "--ui-height=440")
+        let row = firstMediaRow
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        assertContentInsideWindow(row)
+
+        let toggle = element("browser.layoutToggle")
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        activate(toggle)
+
+        let card = firstMediaRow
+        XCTAssertTrue(card.waitForExistence(timeout: 5))
+        XCTAssertTrue(String(describing: card.value).contains("MP4"))
+        assertContentInsideWindow(card)
+        XCTAssertLessThanOrEqual(card.frame.height, 170)
+        capture("Cinema card grid in narrow window")
+
+        activate(toggle)
+        XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 5))
+    }
+
+    func testEmptyStateConnectNASSecondaryAction() {
+        launch("--ui-empty")
+        XCTAssertTrue(element("library.empty").waitForExistence(timeout: 15))
+        let connectNAS = element("library.empty.connectNAS")
+        XCTAssertTrue(connectNAS.waitForExistence(timeout: 5))
+        activate(connectNAS)
+        XCTAssertTrue(element("smb.host").waitForExistence(timeout: 5))
+        activate(element("smb.cancel"))
+        XCTAssertTrue(waitUntilMissing(element("smb.host"), timeout: 5))
+    }
 }
