@@ -901,4 +901,37 @@ final class AetherFilmUITests: XCTestCase {
         attachment.lifetime = .keepAlways
         add(attachment)
     }
+
+    // MARK: - v1 ui-player
+
+    func testPlayerQueuePopoverAndCleanTitleHeader() {
+        launch("--ui-fixtures")
+        XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 15))
+        activate(firstMediaRow)
+        showPlayerControls()
+
+        XCTAssertTrue(element("player.title").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("player.quickTracks").exists)
+        XCTAssertTrue(element("player.quickAspect").exists)
+        XCTAssertTrue(element("player.queue").exists)
+
+        activate(element("player.queue"))
+        XCTAssertTrue(element("player.queue.list").waitForExistence(timeout: 5))
+        capture("Player queue popover")
+        activate(element("player.queue.done"))
+
+        showPlayerControls()
+        activate(element("player.options"))
+        XCTAssertTrue(element("player.options.segment").waitForExistence(timeout: 5))
+        XCTAssertTrue(element("player.options.done").exists)
+        XCTAssertTrue(element("player.autoNext").exists)
+        XCTAssertTrue(element("player.preferredAudioLanguage").exists)
+        XCTAssertTrue(element("player.preferredSubtitleLanguage").exists)
+        capture("Player segmented inspector")
+        activate(element("player.options.done"))
+
+        showPlayerControls()
+        activate(element("player.close"))
+        XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 5))
+    }
 }
