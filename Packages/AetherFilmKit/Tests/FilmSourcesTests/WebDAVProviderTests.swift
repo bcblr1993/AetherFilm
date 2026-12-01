@@ -218,18 +218,13 @@ import FilmDomain
             },
             byteStreamTransport: { request in
                 let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
-                let stream = AsyncThrowingStream<Data, any Error> { continuation in
-                    let task = Task {
-                        // Simulate a huge 200 OK response yielding 1024-byte chunks forever unless stopped.
-                        for index in 0..<100_000 {
-                            if Task.isCancelled { break }
-                            chunksYielded.increment()
-                            continuation.yield(Data(repeating: UInt8(index & 0xFF), count: 1024))
-                            await Task.yield()
-                        }
-                        continuation.finish()
-                    }
-                    continuation.onTermination = { _ in task.cancel() }
+                let requestIndex = LockedCounter()
+                // Pull-based stream deterministically yields 1024-byte chunks only as consumed.
+                let stream = AsyncThrowingStream<Data, any Error> {
+                    let index = requestIndex.incrementAndGet() - 1
+                    guard index < 100_000 else { return nil }
+                    chunksYielded.increment()
+                    return Data(repeating: UInt8(index & 0xFF), count: 1024)
                 }
                 return (stream, response)
             }
@@ -238,7 +233,7 @@ import FilmDomain
         // Reading 1000..2500 stops immediately after 3 chunks (3072 bytes) instead of buffering 100MB.
         let slice = try await provider.readWebDAVFile(connection, password: "pw", path: "dav/huge.mkv", range: 1000..<2500)
         #expect(slice.count == 1500)
-        #expect(chunksYielded.value < 50)
+        #expect(chunksYielded.value == 3)
 
         // Seeking past maximumReadSize on a 200 OK server fails fast without buffering.
         await #expect(throws: SMBError.invalidResponse) {
@@ -273,4 +268,5 @@ private final class LockedCounter: @unchecked Sendable {
     private var count = 0
     var value: Int { lock.withLock { count } }
     func increment() { lock.withLock { count += 1 } }
+    func incrementAndGet() -> Int { lock.withLock { count += 1; return count } }
 }
