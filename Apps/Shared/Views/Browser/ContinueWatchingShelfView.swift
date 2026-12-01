@@ -40,6 +40,7 @@ struct ContinueWatchingShelfView: View {
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .contain)
+        .accessibilityLabel("继续观看")
         .accessibilityIdentifier("continue.shelf")
     }
 }

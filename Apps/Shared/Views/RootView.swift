@@ -214,7 +214,7 @@ struct RootView: View {
                         }
                         .help("连接 NAS 或添加网络地址")
                         .accessibilityLabel("连接 NAS")
-                        .accessibilityIdentifier("library.connectNASMenu")
+                        .accessibilityIdentifier("library.addMenu")
                     }
                 }
         }

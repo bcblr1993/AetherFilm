@@ -19,21 +19,31 @@ struct StatePlaceholder: View {
             Text(description)
         } actions: {
             if actionTitle != nil || secondaryActionTitle != nil {
-                HStack(spacing: 12) {
-                    if let actionTitle, let action {
-                        Button(actionTitle, action: action)
-                            .buttonStyle(.glassProminent)
-                            .accessibilityIdentifier(identifier.map { $0 + ".action" } ?? "state.action")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        actionButtons
                     }
-                    if let secondaryActionTitle, let secondaryAction {
-                        Button(secondaryActionTitle, action: secondaryAction)
-                            .buttonStyle(.glass)
-                            .accessibilityIdentifier(
-                                secondaryIdentifier ?? (identifier.map { $0 + ".secondaryAction" } ?? "state.secondaryAction")
-                            )
+                    VStack(spacing: 10) {
+                        actionButtons
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var actionButtons: some View {
+        if let actionTitle, let action {
+            Button(actionTitle, action: action)
+                .buttonStyle(.glassProminent)
+                .accessibilityIdentifier(identifier.map { $0 + ".action" } ?? "state.action")
+        }
+        if let secondaryActionTitle, let secondaryAction {
+            Button(secondaryActionTitle, action: secondaryAction)
+                .buttonStyle(.glass)
+                .accessibilityIdentifier(
+                    secondaryIdentifier ?? (identifier.map { $0 + ".secondaryAction" } ?? "state.secondaryAction")
+                )
         }
     }
 }
