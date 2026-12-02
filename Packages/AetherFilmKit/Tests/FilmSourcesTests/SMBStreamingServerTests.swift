@@ -111,6 +111,34 @@ struct SMBStreamingServerTests {
         await #expect(throws: (any Error).self) { try await request.value }
     }
 
+    @Test func stopCancelsActivePrefetchedSecondChunkRead() async throws {
+        let totalSize = Int(SMBStreamingServer.initialChunkSize) + 64 * 1_024
+        let bytes = Data((0..<totalSize).map { UInt8($0 % 251) })
+        let fixture = SMBFixtureFileProvider(
+            bytes: bytes,
+            delay: .seconds(20),
+            delayFromOffset: SMBStreamingServer.initialChunkSize
+        )
+        let server = makeServer(provider: fixture, size: Int64(bytes.count))
+        let url = try await server.start()
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let request = Task { try await session.data(from: url) }
+        for _ in 0..<100 {
+            if await fixture.ranges.contains(where: { $0.lowerBound >= SMBStreamingServer.initialChunkSize }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(await fixture.ranges.contains(where: { $0.lowerBound >= SMBStreamingServer.initialChunkSize }))
+        // Give serve a brief moment to finish sending chunk 1 and suspend on pending.task.value.
+        try await Task.sleep(for: .milliseconds(50))
+        let clock = ContinuousClock(), start = clock.now
+        await server.stop()
+        #expect(clock.now - start < .seconds(2))
+        #expect(await fixture.cancelledReads == 1)
+        #expect(await server.readFailure() == nil)
+        await #expect(throws: (any Error).self) { try await request.value }
+    }
+
     @Test func releasingServerCancelsActiveReadAndClosesListener() async throws {
         let fixture = SMBFixtureFileProvider(bytes: Data([1, 2, 3]), delay: .seconds(20))
         var server: SMBStreamingServer? = makeServer(provider: fixture, size: 3)
@@ -209,16 +237,21 @@ struct SMBStreamingServerTests {
 actor SMBFixtureFileProvider: SMBFileProviding {
     let bytes: Data
     private var delay: Duration?
+    private let delayFromOffset: Int64
     private(set) var ranges: [Range<Int64>] = []
     private(set) var cancelledReads = 0
-    init(bytes: Data, delay: Duration? = nil) { self.bytes = bytes; self.delay = delay }
+    init(bytes: Data, delay: Duration? = nil, delayFromOffset: Int64 = 0) {
+        self.bytes = bytes
+        self.delay = delay
+        self.delayFromOffset = delayFromOffset
+    }
     func setDelay(_ delay: Duration?) { self.delay = delay }
     func testConnection(_ connection: SMBConnection, credentials: SMBCredentials) async throws {}
     func listDirectory(_ connection: SMBConnection, credentials: SMBCredentials, path: String) async throws -> [MediaItem] { [] }
     func fileSize(_ connection: SMBConnection, credentials: SMBCredentials, path: String) async throws -> Int64 { Int64(bytes.count) }
     func readFile(_ connection: SMBConnection, credentials: SMBCredentials, path: String, range: Range<Int64>) async throws -> Data {
         ranges.append(range)
-        if let delay {
+        if let delay, range.lowerBound >= delayFromOffset {
             do { try await Task.sleep(for: delay) }
             catch { cancelledReads += 1; throw error }
         }

@@ -50,6 +50,7 @@ public final class FilmPlayer: NSObject {
     @ObservationIgnored private var failureNotified = false
     @ObservationIgnored private weak var drawable: AnyObject?
     @ObservationIgnored private var scopedURLs: [URL] = []
+    @ObservationIgnored private var currentMediaURL: URL?
     @ObservationIgnored private var pendingSeek: Double?
     private struct SeekPresentation {
         let id: UUID
@@ -241,8 +242,11 @@ public final class FilmPlayer: NSObject {
         selectedAudioID = nil
         selectedSubtitleID = nil
         chapters = []
-        subtitleDelay = 0
-        audioDelay = 0
+        if let previousURL = currentMediaURL, previousURL != url {
+            subtitleDelay = 0
+            audioDelay = 0
+        }
+        currentMediaURL = url
         pendingSeek = startAt.isFinite && startAt > 0 ? startAt : nil
         wantsToPlay = true
         didStart = false
