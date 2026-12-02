@@ -27,7 +27,7 @@ struct SMBStreamingServerTests {
             let (full, response) = try await session.data(from: url)
             #expect((response as? HTTPURLResponse)?.statusCode == 200)
             #expect(full == bytes)
-            #expect(await fixture.ranges == [0..<524_288, 524_288..<1_048_576, 1_048_576..<Int64(bytes.count)])
+            #expect(await fixture.ranges == [0..<SMBStreamingServer.initialChunkSize, SMBStreamingServer.initialChunkSize..<Int64(bytes.count)])
 
             for (header, expected) in [("bytes=37-98", 37..<99), ("bytes=-16", (bytes.count - 16)..<bytes.count),
                                        ("bytes=1048576-", 1_048_576..<bytes.count)] {
@@ -108,6 +108,34 @@ struct SMBStreamingServerTests {
         let clock = ContinuousClock(), start = clock.now
         await server.stop()
         #expect(clock.now - start < .seconds(2))
+        await #expect(throws: (any Error).self) { try await request.value }
+    }
+
+    @Test func stopCancelsActivePrefetchedSecondChunkRead() async throws {
+        let totalSize = Int(SMBStreamingServer.initialChunkSize) + 64 * 1_024
+        let bytes = Data((0..<totalSize).map { UInt8($0 % 251) })
+        let fixture = SMBFixtureFileProvider(
+            bytes: bytes,
+            delay: .seconds(20),
+            delayFromOffset: SMBStreamingServer.initialChunkSize
+        )
+        let server = makeServer(provider: fixture, size: Int64(bytes.count))
+        let url = try await server.start()
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let request = Task { try await session.data(from: url) }
+        for _ in 0..<100 {
+            if await fixture.ranges.contains(where: { $0.lowerBound >= SMBStreamingServer.initialChunkSize }) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(await fixture.ranges.contains(where: { $0.lowerBound >= SMBStreamingServer.initialChunkSize }))
+        // Give serve a brief moment to finish sending chunk 1 and suspend on pending.task.value.
+        try await Task.sleep(for: .milliseconds(50))
+        let clock = ContinuousClock(), start = clock.now
+        await server.stop()
+        #expect(clock.now - start < .seconds(2))
+        #expect(await fixture.cancelledReads == 1)
+        #expect(await server.readFailure() == nil)
         await #expect(throws: (any Error).self) { try await request.value }
     }
 
@@ -209,16 +237,21 @@ struct SMBStreamingServerTests {
 actor SMBFixtureFileProvider: SMBFileProviding {
     let bytes: Data
     private var delay: Duration?
+    private let delayFromOffset: Int64
     private(set) var ranges: [Range<Int64>] = []
     private(set) var cancelledReads = 0
-    init(bytes: Data, delay: Duration? = nil) { self.bytes = bytes; self.delay = delay }
+    init(bytes: Data, delay: Duration? = nil, delayFromOffset: Int64 = 0) {
+        self.bytes = bytes
+        self.delay = delay
+        self.delayFromOffset = delayFromOffset
+    }
     func setDelay(_ delay: Duration?) { self.delay = delay }
     func testConnection(_ connection: SMBConnection, credentials: SMBCredentials) async throws {}
     func listDirectory(_ connection: SMBConnection, credentials: SMBCredentials, path: String) async throws -> [MediaItem] { [] }
     func fileSize(_ connection: SMBConnection, credentials: SMBCredentials, path: String) async throws -> Int64 { Int64(bytes.count) }
     func readFile(_ connection: SMBConnection, credentials: SMBCredentials, path: String, range: Range<Int64>) async throws -> Data {
         ranges.append(range)
-        if let delay {
+        if let delay, range.lowerBound >= delayFromOffset {
             do { try await Task.sleep(for: delay) }
             catch { cancelledReads += 1; throw error }
         }
@@ -330,4 +363,48 @@ private enum SMBTCPTestClient {
     }
 
     private static func socketError() -> POSIXError { POSIXError(.init(rawValue: errno) ?? .EIO) }
+}
+
+@Suite struct SMBStreamingAdaptiveChunkTests {
+    private final class RecordingByteRangeReader: ByteRangeReadable, @unchecked Sendable {
+        let totalSize: Int
+        private let lock = NSLock()
+        private var ranges: [Range<Int64>] = []
+
+        init(totalSize: Int) { self.totalSize = totalSize }
+
+        var recordedRanges: [Range<Int64>] { lock.withLock { ranges } }
+
+        func read(range: Range<Int64>) async throws -> Data {
+            lock.withLock { ranges.append(range) }
+            let count = Int(range.upperBound - range.lowerBound)
+            var data = Data(count: count)
+            for i in 0..<count {
+                data[i] = UInt8((Int(range.lowerBound) + i) & 0xFF)
+            }
+            return data
+        }
+    }
+
+    @Test func adaptiveChunkingStartsWith256KBAndScalesTo2MBWithReadAhead() async throws {
+        // 3 MB payload: expects 256 KB first chunk -> 2 MB second chunk -> remaining 768 KB third chunk.
+        let totalSize = 3 * 1_024 * 1_024
+        let reader = RecordingByteRangeReader(totalSize: totalSize)
+        let server = SMBStreamingServer(reader: reader, path: "movies/demo.mkv", size: Int64(totalSize))
+        let url = try await server.start()
+        defer { Task { await server.stop() } }
+
+        let (data, response) = try await URLSession.shared.data(from: url)
+        let http = try #require(response as? HTTPURLResponse)
+        #expect(http.statusCode == 200)
+        #expect(data.count == totalSize)
+        #expect(data[0] == 0)
+        #expect(data[totalSize - 1] == UInt8((totalSize - 1) & 0xFF))
+
+        let ranges = reader.recordedRanges
+        #expect(ranges.count == 3)
+        #expect(ranges[0] == 0..<(256 * 1_024))
+        #expect(ranges[1] == (256 * 1_024)..<(256 * 1_024 + 2 * 1_024 * 1_024))
+        #expect(ranges[2] == (256 * 1_024 + 2 * 1_024 * 1_024)..<Int64(totalSize))
+    }
 }

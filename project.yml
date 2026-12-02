@@ -63,6 +63,7 @@ targets:
             LSItemContentTypes: [public.movie, public.video, org.matroska.mkv, public.avi]
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: 连接你的局域网 NAS，浏览和播放你选择的视频。
         UTImportedTypeDeclarations: &mediaTypes
           - UTTypeIdentifier: org.matroska.mkv
             UTTypeConformsTo: [public.movie]
@@ -118,6 +119,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.aethernative.AetherFilm.ios
         PRODUCT_NAME: AetherFilm
+        ARCHS: arm64
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
       configs:
@@ -138,6 +140,7 @@ targets:
             LSItemContentTypes: [public.movie, public.video, org.matroska.mkv, public.avi]
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: 连接你的局域网 NAS，浏览和播放你选择的视频。
         UTImportedTypeDeclarations: *mediaTypes
     dependencies:
       - package: AetherFilmKit
@@ -203,6 +206,7 @@ targets:
       base:
         PRODUCT_MODULE_NAME: AetherFilmPlaybackTests
         PRODUCT_BUNDLE_IDENTIFIER: com.aethernative.AetherFilm.ios.PlaybackTests
+        ARCHS: arm64
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/AetherFilm.app/AetherFilm
         BUNDLE_LOADER: $(TEST_HOST)
   AetherFilmUITests-macOS:
@@ -226,6 +230,7 @@ targets:
       base:
         PRODUCT_MODULE_NAME: AetherFilmUITests
         PRODUCT_BUNDLE_IDENTIFIER: com.aethernative.AetherFilm.ios.UITests
+        ARCHS: arm64
 schemes:
   AetherFilm-macOS:
     build:

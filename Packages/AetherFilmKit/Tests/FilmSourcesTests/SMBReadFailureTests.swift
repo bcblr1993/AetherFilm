@@ -11,7 +11,7 @@ import FilmDomain
         let server = makeServer(provider, size: 1_048_649, observer: observer)
         let url = try await server.start()
         let response = try await SMBReadFailureTCPClient.receiveAfterHalfClosingWrite(to: url, range: nil)
-        #expect(response.length == 1_048_649 && response.body.count == 524_288)
+        #expect(response.length == 1_048_649 && response.body.count == Int(SMBStreamingServer.initialChunkSize))
         #expect(observer.errors == [.timedOut])
         #expect(await server.readFailure() == .timedOut)
         await provider.setBehavior(.normal)

@@ -220,6 +220,19 @@ final class AetherFilmUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [hidden], timeout: 8), .completed,
                        "Playing video should hide idle controls automatically.")
         capture("Playback with controls hidden")
+        #if os(macOS)
+        app.typeKey(XCUIKeyboardKey.space, modifierFlags: [])
+        XCTAssertTrue(waitForValueContaining("已暂停", in: controls, timeout: 5),
+                      "Space must pause playback while its overlay is hidden.")
+        let pausedTime = playbackTimeText(element("player.time"))
+        let advancedWhilePaused = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+            self.playbackTimeText(self.element("player.time")) != pausedTime
+        }, object: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [advancedWhilePaused], timeout: 3), .timedOut,
+                       "The actual displayed time must remain stable after keyboard pause.")
+        app.typeKey(XCUIKeyboardKey.space, modifierFlags: [])
+        XCTAssertTrue(waitForValueContaining("正在播放", in: controls, timeout: 5))
+        #endif
         showPlayerControls()
         XCTAssertTrue(controls.isHittable)
         activate(controls)
@@ -393,6 +406,65 @@ final class AetherFilmUITests: XCTestCase {
         XCTAssertTrue(video.waitForExistence(timeout: 5))
     }
 
+    func testNASFavoriteAndLastDirectoryRemainAvailableAfterSourceSwitch() {
+        launch("--ui-source-fixtures")
+        let prefix = "media.row.33CCCCCC-4444-5555-8888-AAAABBBBCCCC:"
+        XCTAssertTrue(element(prefix + "Movies").waitForExistence(timeout: 15))
+        activate(element(prefix + "Movies"))
+        XCTAssertTrue(element(prefix + "Movies/Empty").waitForExistence(timeout: 10))
+        activate(element("browser.sourceOptions"))
+        activate(menuAction("设为常用目录"))
+        selectLocalFiles()
+        XCTAssertTrue(element("library.empty").waitForExistence(timeout: 5))
+        selectSection(sidebar: "sidebar.smb.33CCCCCC-4444-5555-8888-AAAABBBBCCCC",
+                      menu: "source.smb.33CCCCCC-4444-5555-8888-AAAABBBBCCCC")
+        XCTAssertTrue(element(prefix + "Movies/Empty").waitForExistence(timeout: 10))
+        activate(element("browser.sourceOptions"))
+        XCTAssertTrue(menuAction("移除常用目录").waitForExistence(timeout: 5))
+        activate(menuAction("共享根目录"))
+        XCTAssertTrue(element(prefix + "Movies").waitForExistence(timeout: 10))
+        activate(element("browser.sourceOptions"))
+        activate(menuAction("Movies"))
+        XCTAssertTrue(element(prefix + "Movies/Empty").waitForExistence(timeout: 10))
+        capture("NAS favorite directory restored")
+    }
+
+    func testAutoplayPreferencePersistsAndShowsNextVideo() {
+        launch("--ui-fixtures")
+        XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 15))
+        activate(firstMediaRow)
+        showPlayerControls()
+        activate(element("player.options"))
+        let autoplay = element("player.autoNext")
+        XCTAssertTrue(autoplay.waitForExistence(timeout: 5))
+        XCTAssertTrue(element("player.nextTitle").exists)
+        #if os(iOS)
+        let toggle = autoplay.switches.firstMatch.exists ? autoplay.switches.firstMatch : autoplay
+        #else
+        let toggle = autoplay
+        #endif
+        XCTAssertEqual(nativeValueString(toggle.value), "1")
+        activate(toggle)
+        XCTAssertTrue(waitForValueContaining("0", in: toggle, timeout: 5))
+        activate(element("player.options.done"))
+        showPlayerControls()
+        activate(element("player.close"))
+        app.terminate(); app.launch()
+        XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 15))
+        activate(firstMediaRow)
+        showPlayerControls()
+        activate(element("player.options"))
+        let reopened = element("player.autoNext")
+        XCTAssertTrue(reopened.waitForExistence(timeout: 5))
+        #if os(iOS)
+        let reopenedToggle = reopened.switches.firstMatch.exists ? reopened.switches.firstMatch : reopened
+        #else
+        let reopenedToggle = reopened
+        #endif
+        XCTAssertTrue(waitForValueContaining("0", in: reopenedToggle, timeout: 5))
+        capture("Autoplay preference restored")
+    }
+
     func testCurrentListFilterShowsNoResults() {
         launch("--ui-fixtures")
         XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 15))
@@ -476,6 +548,68 @@ final class AetherFilmUITests: XCTestCase {
         #endif
     }
 
+    func testWebDAVConnectionValidationAndCancel() {
+        launch("--ui-empty")
+        openWebDAVConnection()
+        let connect = app.buttons.matching(NSPredicate(format: "identifier == %@", "webdav.connect")).firstMatch
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+        XCTAssertFalse(connect.isEnabled)
+
+        replaceText(in: "webdav.host", with: "alist.example.invalid")
+        XCTAssertTrue(connect.isEnabled)
+
+        XCTAssertTrue(element("webdav.port").waitForExistence(timeout: 5))
+        replaceText(in: "webdav.port", with: "0")
+        XCTAssertFalse(connect.isEnabled)
+        replaceText(in: "webdav.port", with: "5244")
+        XCTAssertTrue(connect.isEnabled)
+
+        capture("WebDAV connection form")
+        activate(element("webdav.cancel"))
+        XCTAssertTrue(waitUntilMissing(element("webdav.host"), timeout: 5))
+        XCTAssertTrue(element("library.empty").exists)
+    }
+
+    func testFavoritesAndSortFilterMenu() {
+        launch("--ui-fixtures")
+        let row = firstMediaRow
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        let itemID = row.identifier
+        openContextMenu(on: row)
+        activate(menuAction("加入收藏"))
+
+        selectSection(sidebar: "sidebar.favorites", menu: "source.favorites")
+        XCTAssertTrue(element(itemID).waitForExistence(timeout: 5))
+        capture("Favorites section with starred video")
+
+        selectLocalFiles()
+        XCTAssertTrue(element("browser.sortFilter").waitForExistence(timeout: 5))
+    }
+
+    func testPlaybackAspectRatioAudioDelayAndRepeatSettings() {
+        launch("--ui-fixtures")
+        XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 15))
+        activate(firstMediaRow)
+        showPlayerControls()
+        activate(element("player.options"))
+        XCTAssertTrue(app.navigationBars["播放设置"].waitForExistence(timeout: 5)
+                      || app.staticTexts["播放设置"].exists)
+        XCTAssertTrue(element("player.repeatMode").waitForExistence(timeout: 5))
+        XCTAssertTrue(element("player.skipInterval").exists)
+        XCTAssertTrue(element("player.skipIntro").exists)
+        #if os(iOS)
+        if !element("player.aspectMode").exists {
+            app.swipeUp()
+        }
+        #endif
+        XCTAssertTrue(element("player.aspectMode").waitForExistence(timeout: 5))
+        capture("Playback extended settings")
+        activate(element("player.options.done"))
+        showPlayerControls()
+        activate(element("player.close"))
+        XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 5))
+    }
+
     private func launch(_ arguments: String...) {
         app = XCUIApplication()
         app.launchArguments = ["--ui-testing", "--ui-test-session=\(session)",
@@ -549,6 +683,18 @@ final class AetherFilmUITests: XCTestCase {
         } else {
             activate(element("library.addMenu"))
             activate(element("library.connectSMB"))
+        }
+    }
+
+    private func openWebDAVConnection() {
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
+        if element("sidebar.connectWebDAV").exists {
+            activate(element("sidebar.connectWebDAV"))
+        } else if element("library.connectWebDAV").exists {
+            activate(element("library.connectWebDAV"))
+        } else {
+            activate(element("library.addMenu"))
+            activate(element("library.connectWebDAV"))
         }
     }
 
@@ -754,5 +900,126 @@ final class AetherFilmUITests: XCTestCase {
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
+    }
+
+    // MARK: - v1 ui-library
+
+    func testBrowserGridToggleContinueShelfAndBreadcrumbs() {
+        launch("--ui-fixtures", "--ui-width=620", "--ui-height=440")
+        let row = firstMediaRow
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        assertContentInsideWindow(row)
+
+        let toggle = element("browser.layoutToggle")
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        activate(toggle)
+
+        let card = firstMediaRow
+        XCTAssertTrue(card.waitForExistence(timeout: 5))
+        XCTAssertTrue(String(describing: card.value).contains("MP4"))
+        assertContentInsideWindow(card)
+        XCTAssertLessThanOrEqual(card.frame.height, 170)
+        capture("Cinema card grid in narrow window")
+
+        activate(toggle)
+        XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 5))
+    }
+
+    func testEmptyStateConnectNASSecondaryAction() {
+        launch("--ui-empty")
+        XCTAssertTrue(element("library.empty").waitForExistence(timeout: 15))
+        let connectNAS = element("library.empty.connectNAS")
+        XCTAssertTrue(connectNAS.waitForExistence(timeout: 5))
+        activate(connectNAS)
+        XCTAssertTrue(element("smb.host").waitForExistence(timeout: 5))
+        activate(element("smb.cancel"))
+        XCTAssertTrue(waitUntilMissing(element("smb.host"), timeout: 5))
+    }
+
+    // MARK: - v1 ui-player
+
+    func testPlayerQueuePopoverAndCleanTitleHeader() {
+        launch("--ui-fixtures")
+        XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 15))
+        activate(firstMediaRow)
+        showPlayerControls()
+
+        XCTAssertTrue(element("player.title").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("player.quickTracks").exists)
+        XCTAssertTrue(element("player.quickAspect").exists)
+        XCTAssertTrue(element("player.queue").exists)
+
+        activate(element("player.queue"))
+        XCTAssertTrue(element("player.queue.list").waitForExistence(timeout: 5))
+        capture("Player queue popover")
+        activate(element("player.queue.done"))
+
+        showPlayerControls()
+        activate(element("player.options"))
+        let segment = element("player.options.segment")
+        XCTAssertTrue(segment.waitForExistence(timeout: 5))
+        XCTAssertTrue(element("player.options.done").exists)
+        XCTAssertTrue(element("player.autoNext").exists)
+        let audioTab = segment.buttons["音轨"].firstMatch
+        if audioTab.waitForExistence(timeout: 2) {
+            activate(audioTab)
+        }
+        XCTAssertTrue(element("player.preferredAudioLanguage").waitForExistence(timeout: 5))
+        XCTAssertTrue(element("player.preferredSubtitleLanguage").exists)
+        capture("Player segmented inspector")
+        activate(element("player.options.done"))
+
+        showPlayerControls()
+        activate(element("player.close"))
+        XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 5))
+    }
+
+    // MARK: - v1 ui-nas
+
+    func testUnifiedNASWizardProtocolSwitchPresetsAndTestConnection() {
+        launch("--ui-empty")
+        openSMBConnection()
+
+        XCTAssertTrue(element("nas.protocolPicker").waitForExistence(timeout: 5))
+        XCTAssertTrue(element("smb.discoverShares").waitForExistence(timeout: 5),
+                      "Share discovery must be visible in the primary section without expanding advanced options.")
+        XCTAssertTrue(element("nas.authMode").exists)
+
+        let testButton = element("nas.testConnection")
+        #if os(iOS)
+        revealAboveKeyboard(testButton)
+        #endif
+        XCTAssertTrue(testButton.waitForExistence(timeout: 5))
+        XCTAssertFalse(testButton.isEnabled, "Test connection must be disabled while host is empty.")
+
+        replaceText(in: "smb.host", with: "smb://demo@192.168.50.4:445/nas/videos\n")
+        let hostField = app.textFields.matching(identifier: "smb.host").firstMatch
+        let shareField = app.textFields.matching(identifier: "smb.share").firstMatch
+        XCTAssertTrue(waitForValueContaining("192.168.50.4", in: hostField, timeout: 5))
+        XCTAssertTrue(waitForValueContaining("nas", in: shareField, timeout: 5))
+
+        #if os(iOS)
+        revealAboveKeyboard(testButton)
+        #endif
+        XCTAssertTrue(testButton.isEnabled)
+        activate(testButton)
+        XCTAssertTrue(element("nas.diagnosticBanner").waitForExistence(timeout: 10),
+                      "Non-destructive connection test must show inline diagnostic banner without closing the sheet.")
+        XCTAssertTrue(element("smb.host").exists)
+        capture("Unified NAS wizard SMB test diagnostic")
+
+        let alistPreset = element("nas.preset.alist")
+        XCTAssertTrue(alistPreset.waitForExistence(timeout: 5))
+        activate(alistPreset)
+        XCTAssertTrue(element("webdav.host").waitForExistence(timeout: 5))
+        let webdavPort = app.textFields.matching(identifier: "webdav.port").firstMatch
+        let webdavDir = app.textFields.matching(identifier: "webdav.directory").firstMatch
+        XCTAssertTrue(waitForValueContaining("5244", in: webdavPort, timeout: 5))
+        XCTAssertTrue(waitForValueContaining("dav", in: webdavDir, timeout: 5))
+        capture("Unified NAS wizard Alist WebDAV preset")
+
+        activate(element("webdav.cancel"))
+        XCTAssertTrue(waitUntilMissing(element("webdav.host"), timeout: 5))
+        XCTAssertTrue(element("library.empty").exists)
     }
 }
