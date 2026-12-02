@@ -365,38 +365,49 @@ struct NASConnectionWizardSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
+            VStack(spacing: 0) {
+                #if os(macOS)
                 if !isEditing {
-                    protocolAndPresetSection
+                    macOSProtocolAndPresetHeader
+                    Divider()
                 }
+                #endif
 
-                switch activeProtocol {
-                case .smb:
-                    smbSourceSection
-                    authenticationSection(isSMB: true)
-                    smbAdvancedSection
-                case .webdav:
-                    webdavSourceSection
-                    authenticationSection(isSMB: false)
-                }
+                Form {
+                    #if !os(macOS)
+                    if !isEditing {
+                        protocolAndPresetSection
+                    }
+                    #endif
 
-                connectionTestSection
+                    switch activeProtocol {
+                    case .smb:
+                        smbSourceSection
+                        authenticationSection(isSMB: true)
+                        smbAdvancedSection
+                    case .webdav:
+                        webdavSourceSection
+                        authenticationSection(isSMB: false)
+                    }
 
-                if let connectErrorDiagnostic {
-                    Section {
-                        NASDiagnosticBanner(content: connectErrorDiagnostic)
-                            .accessibilityIdentifier(activeProtocol == .smb ? "smb.error" : "webdav.error")
+                    connectionTestSection
+
+                    if let connectErrorDiagnostic {
+                        Section {
+                            NASDiagnosticBanner(content: connectErrorDiagnostic)
+                                .accessibilityIdentifier(activeProtocol == .smb ? "smb.error" : "webdav.error")
+                        }
+                    }
+
+                    if isConnecting {
+                        Section {
+                            ProgressView(activeProtocol == .smb ? "正在连接 NAS…" : "正在连接 WebDAV…")
+                                .accessibilityIdentifier(activeProtocol == .smb ? "smb.connecting" : "webdav.connecting")
+                        }
                     }
                 }
-
-                if isConnecting {
-                    Section {
-                        ProgressView(activeProtocol == .smb ? "正在连接 NAS…" : "正在连接 WebDAV…")
-                            .accessibilityIdentifier(activeProtocol == .smb ? "smb.connecting" : "webdav.connecting")
-                    }
-                }
+                .formStyle(.grouped)
             }
-            .formStyle(.grouped)
             .navigationTitle(navigationTitle)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -414,7 +425,7 @@ struct NASConnectionWizardSheet: View {
             }
         }
         #if os(macOS)
-        .frame(minWidth: 440, idealWidth: 480, minHeight: isAdvancedExpanded ? 650 : 480)
+        .frame(minWidth: 520, idealWidth: 540, minHeight: isAdvancedExpanded ? 640 : 600, idealHeight: 620)
         #endif
         .onChange(of: activeProtocol) { _, _ in
             smartParseHint = nil
@@ -438,6 +449,52 @@ struct NASConnectionWizardSheet: View {
 
     // MARK: - Form Sections
 
+    #if os(macOS)
+    private var macOSProtocolAndPresetHeader: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("协议", selection: $activeProtocol) {
+                Text("SMB 共享").tag(NASProtocolKind.smb)
+                Text("WebDAV").tag(NASProtocolKind.webdav)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .accessibilityLabel("协议")
+            .accessibilityIdentifier("nas.protocolPicker")
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(NASQuickPreset.allCases) { preset in
+                        Button {
+                            applyPreset(preset)
+                        } label: {
+                            Text(preset.title)
+                                .font(.caption.weight(selectedPreset == preset ? .semibold : .medium))
+                                .foregroundStyle(selectedPreset == preset ? .primary : .secondary)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .adaptiveGlassCapsule(isProminent: selectedPreset == preset)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("nas.preset.\(preset.rawValue)")
+                        .accessibilityLabel(preset.title)
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+
+            Text(selectedPreset.hint)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+        .disabled(isConnecting)
+    }
+    #endif
+
+    #if !os(macOS)
     private var protocolAndPresetSection: some View {
         Section {
             Picker("协议", selection: $activeProtocol) {
@@ -474,6 +531,7 @@ struct NASConnectionWizardSheet: View {
         }
         .disabled(isConnecting)
     }
+    #endif
 
     private var smbSourceSection: some View {
         Section {

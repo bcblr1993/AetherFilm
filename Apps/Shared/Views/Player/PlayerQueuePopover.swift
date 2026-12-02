@@ -15,6 +15,37 @@ struct PlayerQueuePopover: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        VStack(spacing: 0) {
+            HStack {
+                Text("播放队列")
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Button("完成", action: onDismiss)
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .accessibilityLabel("完成")
+                    .accessibilityIdentifier("player.queue.done")
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            List {
+                ForEach(queueItems) { entry in
+                    queueRow(entry)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(reduceTransparency ? .automatic : .hidden)
+            .accessibilityLabel("播放队列")
+            .accessibilityIdentifier("player.queue.list")
+        }
+        .tint(AppStore.playerAccentColor)
+        .frame(width: 340, height: 420)
+        #else
         NavigationStack {
             List {
                 ForEach(queueItems) { entry in
@@ -25,9 +56,7 @@ struct PlayerQueuePopover: View {
             .scrollContentBackground(reduceTransparency ? .automatic : .hidden)
             .accessibilityIdentifier("player.queue.list")
             .navigationTitle("播放队列")
-            #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
-            #endif
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成", action: onDismiss)
@@ -36,12 +65,9 @@ struct PlayerQueuePopover: View {
             }
         }
         .tint(AppStore.playerAccentColor)
-        #if os(iOS)
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
         .modifier(QueueBackgroundModifier(reduceTransparency: reduceTransparency))
-        #else
-        .frame(width: 340, height: 420)
         #endif
     }
 
@@ -133,6 +159,7 @@ struct PlayerQueuePopover: View {
     }
 }
 
+#if !os(macOS)
 private struct QueueBackgroundModifier: ViewModifier {
     let reduceTransparency: Bool
 
@@ -144,3 +171,4 @@ private struct QueueBackgroundModifier: ViewModifier {
         }
     }
 }
+#endif
