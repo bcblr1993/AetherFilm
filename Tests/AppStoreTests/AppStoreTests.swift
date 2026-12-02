@@ -465,6 +465,7 @@ import FilmSources
         XCTAssertFalse(player.isMuted)
 
         // Loading a new media URL must reset sync offsets so delays never bleed across episodes.
+        player.load(url: URL(string: "https://example.invalid/episode-1.mp4")!)
         player.setSubtitleDelay(1.5)
         player.setAudioDelay(-0.5)
         XCTAssertEqual(player.subtitleDelay, 1.5, accuracy: 0.001)

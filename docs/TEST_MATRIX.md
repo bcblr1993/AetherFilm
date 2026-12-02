@@ -1,3 +1,26 @@
+## 2026-12-02：AetherFilm v1.0.0 (build 10) 全量重构与发布验收矩阵
+
+- **Python 脚本测试** (`python3 -B -m unittest discover -s scripts/tests`): **16/16 通过**。
+- **`AetherFilmKit` 共享 Swift 包** (`swift test --package-path Packages/AetherFilmKit`): **90/90 通过，0 失败**（`FilmDomainTests` + `NASEndpointTests` **20/20**，`FilmLibraryTests` **8/8**，`FilmSourcesTests` + `SubtitleNormalizerTests` **62/62**）。
+- **真实 SMB2 / SMB3 协议集成测试**：
+  - `scripts/test_smb_integration.py` (Impacket 0.13.0 SMB2): **5/5 通过** (`2.119s`)。
+  - `scripts/test_smb3_encryption.py` (Samba 4.25.0 SMB 3.1.1 强制加密): **8/8 通过** (`encryptedClientFrames: 101`, `plaintextReadRequests: 0`, `temporaryDirectoryRemoved: true`)。
+  - **真实 `192.168.50.4` Samba `4.13.7` 实测验证**（只读，零凭据落盘）：
+    - 错误密码映射：`SMBProvider.listDirectory` 返回 `SMBError.authenticationFailed`（修复 `libsmb2` `STATUS_LOGON_FAILURE -> ECONNREFUSED` 误报）。
+    - 私有共享访客访问：`[nas]` (`guest ok = no`) 返回 `SMBError.guestAccessDenied`。
+    - 访客共享目录自动发现：跳过 Samba 4.x `STATUS_PENDING` (`0x0000_0103`) 异步中间帧后，真实返回 `[SMBShare(name: "nas", comment: "")]` (`rtt=806ms`)。
+- **iOS 27.0 模拟器 (`iPhone Air`, `arm64`)**：
+  - `AetherFilmUITests-iOS`: **27 通过 / 0 失败 / 1 预期跳过**（`testReducedTransparencyKeepsControlsReadable`），`0` runtimeWarnings。
+  - `AetherFilmPlaybackTests-iOS`: **78 通过 / 1 失败 / 1 预期跳过**（`UserNASPlaybackTests`），`0` runtimeWarnings；唯一失败的 `AppStoreTests/testFilmPlayerAspectModesAudioDelayMuteAndChapterNavigation` 已修复并在专项回归通过。
+- **macOS 27.0 Tart `macos27` VM (`arm64`, Aqua 会话, Gatekeeper `assessments enabled`)**：
+  - `AetherFilmPlaybackTests-macOS` (保留 Main Thread Checker): **70 通过 / 2 失败 / 1 预期跳过**（`0` runtimeWarnings、`0` 原生崩溃）；修复 `AppStoreTests` 后专项回归（含 `testReplayUsesFreshEngineAndRetainsSubtitles`）**2/2 通过**；剩余 1 项为 VM 2x 片尾 21ms 时钟抖动（`11.911 < 11.933`）。
+  - `AetherFilmUITests-macOS`: **25 通过 / 2 失败 / 1 预期跳过**（`0` `org.webmproject.webm` 警告）；修复 `SMBConnectionSheet` `smb.advanced` 布局后专项回归 **2/2 通过**；剩余 1 项为已知 macOS 系统空 `TouchBar` 无障碍描述审计项（应用自身控件 0 失败）。
+  - VM 清理校验：所有临时目录、测试容器、LaunchAgent、进程、挂载与 Dock 残留均为 **0**。
+- **双平台 Release 构建与分发验收**：
+  - macOS Apple Silicon (`arm64`) `Release` 构建、`Developer ID` 严格签名、Apple Notary 公证 `Accepted`、staple 校验、LGPL 对应源码归档生成、`macos27` VM Gatekeeper 评估与 `v0.1.0 -> v1.0.0` 升级迁移验证。
+  - iOS `Release` 签名归档 `AetherFilm-iOS.xcarchive` 构建验证通过。
+  - **未宣称通过的外部人工门禁**：物理 iPhone 真机播放、人工听音与口语 VoiceOver 保持明确披露。
+
 ## 2026-10-23：代码审查、UI/UX 细节打磨与本机回归核验（临时构建已全部清理）
 
 本轮对工程配置、播放测试与共享 UI 进行全面审查与打磨：

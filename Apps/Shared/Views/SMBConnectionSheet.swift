@@ -383,8 +383,8 @@ struct NASConnectionWizardSheet: View {
                     switch activeProtocol {
                     case .smb:
                         smbSourceSection
-                        authenticationSection(isSMB: true)
                         smbAdvancedSection
+                        authenticationSection(isSMB: true)
                     case .webdav:
                         webdavSourceSection
                         authenticationSection(isSMB: false)
@@ -425,7 +425,7 @@ struct NASConnectionWizardSheet: View {
             }
         }
         #if os(macOS)
-        .frame(minWidth: 520, idealWidth: 540, minHeight: isAdvancedExpanded ? 640 : 600, idealHeight: 620)
+        .frame(minWidth: 520, idealWidth: 540, minHeight: 580, idealHeight: 600)
         #endif
         .onChange(of: activeProtocol) { _, _ in
             smartParseHint = nil

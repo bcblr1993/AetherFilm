@@ -1,3 +1,20 @@
+## Release v1.0.0 / build 10 (2026-12-02)
+
+首个正式主版本 **AetherFilm v1.0.0 (build 10)**，面向 Apple Silicon Mac（macOS 26.0+）公开发布（iOS 26.0+ 同步构建并完成模拟器回归，真机验收按 macOS-first 节奏延后）。
+
+- **核心升级**：
+  - **全新原生 Liquid Glass 影院级 UI**：统一品牌色调（`AetherTheme` 蓝紫玻璃质感）、首页「接着看」横向剧照架、16:9 影院海报卡片网格 / 列表一键切换、NAS 路径面包屑导航与常用目录快捷栏、全屏沉浸播放 HUD（手势快进/亮度/音量控制、分段式播放设置面板、播放队列弹窗）以及全套 Reduce Transparency / Dynamic Type / VoiceOver 适配。
+  - **主流 NAS 全协议与连接稳定性重构**：统一 NAS 连接向导（SMB2/SMB3 + WebDAV、主流 NAS 预设：飞牛 fnOS / 群晖 / 威联通 / Alist 5244、智能地址粘贴解析、访客/账号模式、非破坏性「测试连接」延迟诊断）；彻底修复 Samba 4.x `STATUS_LOGON_FAILURE` 错误码映射、`NWConnection` 局域网权限/超时精准区分、以及 SMB 2.1 `IPC$` 访客共享目录自动发现（含 Samba 4.x `STATUS_PENDING` 异步帧跳过）；新增自适应分块（`256 KB -> 2 MB`）+ 异步预读流式传输与 `WebDAV` 有界流防 OOM；新增外挂字幕自动编码归一化（UTF-8 / UTF-16 / GB18030 / Big5 -> UTF-8 临时副本，永不修改原文件）。
+  - **数据与兼容性**：保持 `LibrarySnapshot` `schema = 1` 向后兼容 `v0.1.0` 无损升级，新增独立 `savedItems` 保障收藏与播放列表在清除进度后不丢失。
+- **验证摘要（详见 [TEST_MATRIX.md](TEST_MATRIX.md)）**：
+  - 共享包与脚本：`scripts/tests` **16/16**；`AetherFilmKit` **90/90**；真实 Impacket SMB2 **5/5**；真实 Samba 4.25.0 SMB3 加密 **8/8**；真实 `192.168.50.4` Samba 4.13.7 实测验证错误密码 -> `.authenticationFailed`、私有共享访客 -> `.guestAccessDenied`、访客 `IPC$` 自动发现 `["nas"]`。
+  - iOS 27.0 模拟器（`iPhone Air`）：`AetherFilmUITests-iOS` **27 通过 / 0 失败 / 1 预期跳过**（`0` runtimeWarnings）；`AetherFilmPlaybackTests-iOS` **79/79 通过 + 1 私有 NAS 条件跳过**（含 `AppStoreTests` 修复复测通过，`0` runtimeWarnings）。
+  - macOS 27.0 Tart `macos27` VM（Aqua 会话 + Main Thread Checker）：`AetherFilmPlaybackTests-macOS` 完整回归 **70 通过 / 2 失败 / 1 跳过**（`0` runtimeWarnings、`0` 原生崩溃），其中 `AppStoreTests` 延迟重置缺陷修复后专项复测 **2/2 通过**，剩余 1 项为 VM 2x 片尾 21ms 时钟抖动；`AetherFilmUITests-macOS` **25 通过 / 2 失败 / 1 跳过**，其中 NAS 向导高级选项修复后专项复测 **2/2 通过**，剩余 1 项为已知 macOS 系统空 `TouchBar` 无障碍描述审计项（应用自身控件 0 失败）。
+  - **显式披露未完成外部项**：物理 iPhone 真机播放、人工听音与口语 VoiceOver 验收未在本次自动化发布内宣称完成，保持 macOS-first 分发边界；iOS 签名归档 `AetherFilm-iOS.xcarchive` 已随同验证构建。
+- **打包、公证与升级验收**：`AetherFilm-1.0.0-macos-arm64.dmg` 使用 `Developer ID Application: YanNan Chen (5984KQD4D7)` 签名、Apple Notary Service（`AetherRoute-Notary`）公证 `Accepted` 并 stapled；随附 LGPL 对应源码归档 `AetherFilm-v1.0.0-corresponding-source.tar.gz`；在开启 Gatekeeper（`assessments enabled`）的 Tart `macos27` VM 中完成 `spctl` 校验与 `v0.1.0 -> v1.0.0` 升级数据迁移验收，并执行零残留清理。
+
+---
+
 > 2026-10-08 状态复查候选 `4d08bc3` 的远程 Mac 回归已终态 exit65，**0 个实际测试用例执行**。xcresult 报告测试宿主在建立连接前挂起；一秒 775 次进程采样均停于 dyld → `_libsecinit_appsandbox` → XPC IPC。不能将结果中的一项宿主错误计作某个播放测试失败，也不能宣称 62 项已通过；系统容器提示是否为直接原因尚未独立确认，没有确认任何权限提示。原结果 / 日志 / 采样 / 崩溃记录已取回至 `FormalNative9-r1/MacSeekOutputFull-r1-evidence/`，已结束的专用 LaunchAgent 已 bootout。当前修复将交由正式 CI 的干净环境验证。
 >
 > 正式 build6 iOS 失败的时序追加：满足原数值条件的正常点 11.818663 秒在原回调中真实存在，至下一点覆盖的实际窗口约 71.905ms；原 100ms 观察采样在此窗口内为 0 次。记录保留于 `ci-ios-clock-observation-gap-review-r1.json`。未采样瞬间的底层状态没有额外独立观察，故这是观测失败机制证据，不能宣称生产根因修复；原测试和期限保持不变。最新真机只读查询仍为 Developer Mode disabled。

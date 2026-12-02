@@ -87,7 +87,7 @@ cp THIRD_PARTY_NOTICES.md LICENSE "$STAGE/Notices/"
 cp Apps/Resources/Notices/AetherVLCBridge-LICENSE.txt Apps/Resources/Notices/AetherVLCBridge-SOURCE.txt "$STAGE/Notices/"
 cat > "$STAGE/安装说明.txt" <<'TEXT'
 将 AetherFilm 拖入 Applications（应用程序）。需要 Apple Silicon Mac 和 macOS 26 或更新系统。
-在应用中选择自己的视频，或连接 NAS 的 SMB 共享。
+在应用中选择自己的视频，或连接 NAS 的 SMB / WebDAV 共享。
 从应用列表移除视频不会删除原文件。
 项目、支持与许可证：https://github.com/bcblr1993/AetherFilm
 TEXT
