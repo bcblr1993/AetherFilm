@@ -174,26 +174,23 @@ struct RootView: View {
                 .navigationTitle(navigationTitle)
                 .toolbar {
                     ToolbarItemGroup(placement: .primaryAction) {
-                        Button {
+                        Button(browseLayout.toggleLabel, systemImage: browseLayout.toggleSymbol) {
                             browseLayout = browseLayout.toggled
-                        } label: {
-                            Label(browseLayout.toggleLabel, systemImage: browseLayout.toggleSymbol)
                         }
                         .help(browseLayout.toggleLabel)
                         .accessibilityLabel(browseLayout.toggleLabel)
                         .accessibilityIdentifier("browser.layoutToggle")
 
-                        Button {
+                        Button("导入视频", systemImage: "plus") {
                             showingImporter = true
-                        } label: {
-                            Label("导入视频", systemImage: "plus")
                         }
                         .help("导入本地视频")
                         .disabled(store.isImporting)
+                        .accessibilityLabel("导入视频")
                         .accessibilityIdentifier("library.import")
                         .keyboardShortcut("o", modifiers: .command)
 
-                        Menu {
+                        Menu("连接 NAS", systemImage: "externaldrive.badge.plus") {
                             Button("连接 SMB", systemImage: "externaldrive.badge.plus") {
                                 showingSMBConnection = true
                             }
@@ -209,8 +206,6 @@ struct RootView: View {
                                 showingDirectStream = true
                             }
                             .accessibilityIdentifier("library.addDirectStream")
-                        } label: {
-                            Label("连接 NAS", systemImage: "externaldrive.badge.plus")
                         }
                         .help("连接 NAS 或添加网络地址")
                         .accessibilityLabel("连接 NAS")
@@ -987,15 +982,18 @@ struct RootView: View {
     #endif
 
     private static var videoTypes: [UTType] {
-        [
+        var types: [UTType] = [
             .movie,
             .video,
             .mpeg4Movie,
             .quickTimeMovie,
             .avi,
             .mpeg2TransportStream,
-            UTType(importedAs: "org.matroska.mkv", conformingTo: .movie),
-            UTType(importedAs: "org.webmproject.webm", conformingTo: .movie)
+            UTType(importedAs: "org.matroska.mkv", conformingTo: .movie)
         ]
+        if let webm = UTType(filenameExtension: "webm", conformingTo: .movie) {
+            types.append(webm)
+        }
+        return types
     }
 }

@@ -21,6 +21,9 @@ struct PlayerInspectorSheet: View {
     let onImportSubtitle: () -> Void
 
     @State private var selectedTab: PlayerInspectorTab = .all
+    #if os(iOS)
+    @State private var selectedDetent: PresentationDetent = .large
+    #endif
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var audioLanguageBinding: Binding<PlayerLanguageOption> {
@@ -100,7 +103,7 @@ struct PlayerInspectorSheet: View {
         }
         .tint(AppStore.playerAccentColor)
         #if os(iOS)
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.medium, .large], selection: $selectedDetent)
         .presentationDragIndicator(.visible)
         .modifier(InspectorBackgroundModifier(reduceTransparency: reduceTransparency))
         #else
