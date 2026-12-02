@@ -973,4 +973,53 @@ final class AetherFilmUITests: XCTestCase {
         activate(element("player.close"))
         XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 5))
     }
+
+    // MARK: - v1 ui-nas
+
+    func testUnifiedNASWizardProtocolSwitchPresetsAndTestConnection() {
+        launch("--ui-empty")
+        openSMBConnection()
+
+        XCTAssertTrue(element("nas.protocolPicker").waitForExistence(timeout: 5))
+        XCTAssertTrue(element("smb.discoverShares").waitForExistence(timeout: 5),
+                      "Share discovery must be visible in the primary section without expanding advanced options.")
+        XCTAssertTrue(element("nas.authMode").exists)
+
+        let testButton = element("nas.testConnection")
+        #if os(iOS)
+        revealAboveKeyboard(testButton)
+        #endif
+        XCTAssertTrue(testButton.waitForExistence(timeout: 5))
+        XCTAssertFalse(testButton.isEnabled, "Test connection must be disabled while host is empty.")
+
+        replaceText(in: "smb.host", with: "smb://demo@192.168.50.4:445/nas/videos\n")
+        let hostField = app.textFields.matching(identifier: "smb.host").firstMatch
+        let shareField = app.textFields.matching(identifier: "smb.share").firstMatch
+        XCTAssertTrue(waitForValueContaining("192.168.50.4", in: hostField, timeout: 5))
+        XCTAssertTrue(waitForValueContaining("nas", in: shareField, timeout: 5))
+
+        #if os(iOS)
+        revealAboveKeyboard(testButton)
+        #endif
+        XCTAssertTrue(testButton.isEnabled)
+        activate(testButton)
+        XCTAssertTrue(element("nas.diagnosticBanner").waitForExistence(timeout: 10),
+                      "Non-destructive connection test must show inline diagnostic banner without closing the sheet.")
+        XCTAssertTrue(element("smb.host").exists)
+        capture("Unified NAS wizard SMB test diagnostic")
+
+        let alistPreset = element("nas.preset.alist")
+        XCTAssertTrue(alistPreset.waitForExistence(timeout: 5))
+        activate(alistPreset)
+        XCTAssertTrue(element("webdav.host").waitForExistence(timeout: 5))
+        let webdavPort = app.textFields.matching(identifier: "webdav.port").firstMatch
+        let webdavDir = app.textFields.matching(identifier: "webdav.directory").firstMatch
+        XCTAssertTrue(waitForValueContaining("5244", in: webdavPort, timeout: 5))
+        XCTAssertTrue(waitForValueContaining("dav", in: webdavDir, timeout: 5))
+        capture("Unified NAS wizard Alist WebDAV preset")
+
+        activate(element("webdav.cancel"))
+        XCTAssertTrue(waitUntilMissing(element("webdav.host"), timeout: 5))
+        XCTAssertTrue(element("library.empty").exists)
+    }
 }
