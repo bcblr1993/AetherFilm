@@ -349,10 +349,17 @@ public actor SMBStreamingServer {
                 do {
                     if let pending = prefetched, pending.offset == offset {
                         prefetched = nil
-                        data = try await pending.task.value
+                        data = try await withTaskCancellationHandler {
+                            try await pending.task.value
+                        } onCancel: {
+                            pending.task.cancel()
+                        }
                     } else {
-                        prefetched?.task.cancel()
-                        prefetched = nil
+                        if let stale = prefetched {
+                            prefetched = nil
+                            stale.task.cancel()
+                            _ = await stale.task.result
+                        }
                         data = try await readBoundedChunk(start: offset, limit: chunkEnd)
                     }
                 } catch {
@@ -375,7 +382,16 @@ public actor SMBStreamingServer {
                     prefetched = (offset: nextOffset, task: prefetchTask)
                 }
 
-                try await client.sendHTTP(data)
+                do {
+                    try await client.sendHTTP(data)
+                } catch {
+                    if let pending = prefetched {
+                        prefetched = nil
+                        pending.task.cancel()
+                        _ = await pending.task.result
+                    }
+                    throw error
+                }
 #if DEBUG
                 debugRequest?.record(.chunkSendComplete, offset: offset, count: Int64(data.count))
 #endif
