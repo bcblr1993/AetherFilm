@@ -225,12 +225,22 @@ enum SMB2GuestShareEnumerator {
         framed.append(packet)
 
         try await sendAll(connection, data: framed)
-        let nbHeader = try await receiveExact(connection, length: 4)
-        let payloadLen = (Int(nbHeader[1]) << 16) | (Int(nbHeader[2]) << 8) | Int(nbHeader[3])
-        guard payloadLen >= 64, payloadLen <= maxResponseBytes else {
-            throw SMBError.invalidResponse
+        for _ in 0..<8 {
+            let nbHeader = try await receiveExact(connection, length: 4)
+            let payloadLen = (Int(nbHeader[1]) << 16) | (Int(nbHeader[2]) << 8) | Int(nbHeader[3])
+            guard payloadLen >= 64, payloadLen <= maxResponseBytes else {
+                throw SMBError.invalidResponse
+            }
+            let response = try await receiveExact(connection, length: payloadLen)
+            let header = try SMB2GuestShareWire.parseHeader(response)
+            // Samba 4.x may emit interim async STATUS_PENDING (0x00000103) frames on named-pipe
+            // IOCTL/FSCTL_PIPE_TRANSCEIVE before delivering the real reply frame.
+            if header.status == SMB2GuestShareWire.statusPending {
+                continue
+            }
+            return response
         }
-        return try await receiveExact(connection, length: payloadLen)
+        throw SMBError.invalidResponse
     }
 
     private static func sendAll(_ connection: NWConnection, data: Data) async throws {
@@ -289,6 +299,7 @@ enum SMB2GuestShareEnumerator {
 /// Pure, bounds-checked SMB2 + DCERPC + NDR packet builder and parser for guest share discovery.
 enum SMB2GuestShareWire {
     static let smb2Magic: [UInt8] = [0xFE, 0x53, 0x4D, 0x42]
+    static let statusPending: UInt32 = 0x0000_0103
     static let statusMoreProcessingRequired: UInt32 = 0xC000_0016
     static let statusAccessDenied: UInt32 = 0xC000_0022
     static let statusLogonFailure: UInt32 = 0xC000_006D
