@@ -570,6 +570,48 @@ final class AetherFilmUITests: XCTestCase {
         XCTAssertTrue(element("library.empty").exists)
     }
 
+    func testMediaServerSheetValidationAndCancel() {
+        launch("--ui-empty")
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
+        if element("sidebar.connectMediaServer").exists {
+            activate(element("sidebar.connectMediaServer"))
+        } else {
+            activate(element("library.addMenu"))
+            activate(element("library.connectMediaServer"))
+        }
+        let connect = app.buttons.matching(NSPredicate(format: "identifier == %@", "mediaserver.connect")).firstMatch
+        XCTAssertTrue(connect.waitForExistence(timeout: 5))
+        XCTAssertFalse(connect.isEnabled)
+
+        replaceText(in: "mediaserver.url", with: "http://jellyfin.local:8096")
+        XCTAssertFalse(connect.isEnabled)
+        replaceText(in: "mediaserver.username", with: "viewer")
+        XCTAssertTrue(connect.isEnabled)
+
+        capture("Media server connection form")
+        activate(element("mediaserver.cancel"))
+        XCTAssertTrue(waitUntilMissing(element("mediaserver.url"), timeout: 5))
+        XCTAssertTrue(element("library.empty").exists)
+    }
+
+    func testMediaDetailSheetAndSmartLibrarySections() {
+        launch("--ui-fixtures")
+        let row = firstMediaRow
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        openContextMenu(on: row)
+        activate(menuAction("影片详情"))
+        XCTAssertTrue(element("detail.title").waitForExistence(timeout: 5))
+        XCTAssertTrue(element("detail.play").exists)
+        capture("Media detail sheet")
+        activate(element("detail.done"))
+        XCTAssertTrue(waitUntilMissing(element("detail.title"), timeout: 5))
+
+        selectSection(sidebar: "sidebar.movies", menu: "source.movies")
+        XCTAssertTrue(firstMediaRow.waitForExistence(timeout: 5))
+        selectSection(sidebar: "sidebar.downloads", menu: "source.downloads")
+        XCTAssertTrue(element("downloads.empty").waitForExistence(timeout: 5))
+    }
+
     func testFavoritesAndSortFilterMenu() {
         launch("--ui-fixtures")
         let row = firstMediaRow

@@ -583,6 +583,189 @@ import FilmSources
         await store.stopStreaming()
         XCTAssertFalse(FileManager.default.fileExists(atPath: normalizedURL.path))
     }
+
+    func testMediaServerBrowseStreamingWatchedSyncAndCleanup() async throws {
+        let serverProvider = MockMediaServerProvider()
+        let downloadsDir = directory.appendingPathComponent("Downloads")
+        let store = AppStore(
+            library: LibraryStore(url: directory.appendingPathComponent("library.json")),
+            mediaServer: serverProvider,
+            downloadsDirectory: downloadsDir,
+            mediaServerTokenReader: { _ in "mock-token-123" }
+        )
+        await store.load()
+        let draft = MediaServerDraft(
+            kind: .jellyfin,
+            name: "Home Jellyfin",
+            baseURL: "http://jellyfin.local:8096",
+            username: "viewer",
+            password: "secret"
+        )
+        try await store.addMediaServer(draft)
+        XCTAssertEqual(store.mediaServerConnections.count, 1)
+        let server = try XCTUnwrap(store.mediaServerConnections.first)
+        XCTAssertEqual(store.displayItems.map(\.name), ["Movies"])
+
+        let folder = try XCTUnwrap(store.displayItems.first)
+        await store.play(folder)
+        XCTAssertEqual(store.mediaServerTrail.count, 1)
+        XCTAssertEqual(store.displayItems.map(\.name), ["Dune.2021.mkv"])
+
+        let movie = try XCTUnwrap(store.displayItems.first)
+        XCTAssertEqual(store.nfoMetadata(for: movie)?.title, "Dune")
+        let prepared = try await store.preparePlayback(movie)
+        XCTAssertFalse(prepared.url.absoluteString.contains("mock-token-123"))
+        let (streamed, _) = try await URLSession.shared.data(from: prepared.url)
+        XCTAssertEqual(streamed, Data("jellyfin-direct-stream".utf8))
+        await store.stopStreaming()
+
+        await store.syncMediaServerWatched(movie, watched: true)
+        let syncedWatched = await serverProvider.lastWatchedReport
+        XCTAssertEqual(syncedWatched?.itemID, "movie-1")
+        XCTAssertEqual(syncedWatched?.watched, true)
+
+        await store.popMediaServerFolder()
+        XCTAssertTrue(store.mediaServerTrail.isEmpty)
+        XCTAssertEqual(store.displayItems.map(\.name), ["Movies"])
+
+        await store.removeMediaServer(server)
+        XCTAssertTrue(store.mediaServerConnections.isEmpty)
+    }
+
+    func testOfflineDownloadPrefersLocalCopyAndDeletePreservesRemote() async throws {
+        let webdavProvider = MockWebDAVProvider()
+        let downloadsDir = directory.appendingPathComponent("Downloads")
+        let connection = WebDAVConnection(name: "Alist", host: "fixture.invalid", port: 5244, rootPath: "dav/Movies", username: "viewer", useHTTPS: false)
+        let store = AppStore(
+            library: LibraryStore(url: directory.appendingPathComponent("library.json")),
+            webdav: webdavProvider,
+            downloadsDirectory: downloadsDir,
+            credentialsReader: { _ in SMBCredentials(username: "viewer", password: "secret") }
+        )
+        await store.load()
+        store.snapshot.webdavConnections = [connection]
+        await store.select(.webdav(connection.id))
+        let video = try XCTUnwrap(store.displayItems.first)
+
+        await store.downloadForOffline(video)
+        XCTAssertTrue(store.isDownloadedOffline(video))
+        XCTAssertEqual(store.downloadedItems.map(\.id), [video.id])
+
+        // Playing should resolve directly to the downloaded local file URL rather than a loopback HTTP stream.
+        let prepared = try await store.preparePlayback(video)
+        XCTAssertTrue(prepared.url.isFileURL)
+        XCTAssertEqual(try Data(contentsOf: prepared.url), Data("webdav-video-stream".utf8))
+        await store.stopStreaming()
+
+        await store.deleteOfflineDownload(video)
+        XCTAssertFalse(store.isDownloadedOffline(video))
+        XCTAssertTrue(store.downloadedItems.isEmpty)
+    }
+
+    func testSmartLibraryOrganizationSidecarNFOIntroSkipAndBackupMerge() async throws {
+        let videoURL = directory.appendingPathComponent("Arrival.2016.2160p.mkv")
+        let nfoURL = directory.appendingPathComponent("Arrival.2016.2160p.nfo")
+        try Data("video".utf8).write(to: videoURL)
+        try Data("<movie><title>降临</title><year>2016</year><rating>8.0</rating><plot>语言学家与外星生命沟通。</plot></movie>".utf8).write(to: nfoURL)
+
+        let movie = MediaItem(name: videoURL.lastPathComponent, path: videoURL.path)
+        let ep1 = MediaItem(name: "Silo.S01E01.mkv", path: directory.appendingPathComponent("Silo.S01E01.mkv").path)
+        let ep2 = MediaItem(name: "Silo.S01E02.mkv", path: directory.appendingPathComponent("Silo.S01E02.mkv").path)
+
+        let store = makeStore()
+        await store.load()
+        store.snapshot.localItems = [movie, ep2, ep1]
+
+        XCTAssertEqual(store.organizedLibrary.movies.map(\.id), [movie.id])
+        XCTAssertEqual(store.organizedLibrary.shows.count, 1)
+        XCTAssertEqual(store.organizedLibrary.shows[0].seasons[0].episodes.map(\.id), [ep1.id, ep2.id])
+
+        let loadedNFO = await store.loadSidecarNFOIfAvailable(for: movie)
+        XCTAssertEqual(loadedNFO?.title, "降临")
+        XCTAssertEqual(loadedNFO?.rating, 8.0)
+
+        await store.setIntroSkipDuration(120)
+        XCTAssertEqual(store.snapshot.introSkipDuration, 120)
+
+        let backup = try store.exportLibraryBackup()
+        let restoredStore = AppStore(library: LibraryStore(url: directory.appendingPathComponent("restored.json")))
+        await restoredStore.load()
+        try await restoredStore.importLibraryBackup(from: backup)
+        XCTAssertEqual(restoredStore.snapshot.introSkipDuration, 120)
+        XCTAssertEqual(restoredStore.nfoMetadata(for: movie)?.title, "降临")
+    }
+
+    func testFilmPlayerProControlsVolumeBoostAdjustmentsDeinterlaceABLoopAndStats() {
+        let player = FilmPlayer()
+        XCTAssertEqual(player.volumeBoost, 1.0, accuracy: 0.001)
+        player.setVolumeBoost(1.8)
+        XCTAssertEqual(player.volumeBoost, 1.8, accuracy: 0.001)
+        player.setVolumeBoost(5.0)
+        XCTAssertEqual(player.volumeBoost, 2.0, accuracy: 0.001)
+
+        XCTAssertTrue(player.videoAdjustments.isDefault)
+        player.setVideoAdjustments(VideoAdjustments(brightness: 1.25, contrast: 1.1, saturation: 1.3, gamma: 0.9, hue: 15))
+        XCTAssertFalse(player.videoAdjustments.isDefault)
+        XCTAssertEqual(player.videoAdjustments.brightness, 1.25, accuracy: 0.001)
+        player.resetVideoAdjustments()
+        XCTAssertTrue(player.videoAdjustments.isDefault)
+
+        XCTAssertEqual(player.deinterlaceMode, .auto)
+        player.setDeinterlaceMode(.on)
+        XCTAssertEqual(player.deinterlaceMode, .on)
+
+        player.setABLoopPointA(10)
+        XCTAssertEqual(player.abLoop.pointA, 10)
+        XCTAssertFalse(player.abLoop.isActive)
+        player.setABLoopPointB(25)
+        XCTAssertTrue(player.abLoop.isActive)
+        player.clearABLoop()
+        XCTAssertFalse(player.abLoop.isActive)
+
+        let stats = player.playbackStatistics
+        XCTAssertEqual(stats.volumeBoost, 2.0, accuracy: 0.001)
+        XCTAssertEqual(stats.deinterlaceMode, .on)
+    }
+}
+
+private actor MockMediaServerProvider: MediaServerProviding {
+    private let payload = Data("jellyfin-direct-stream".utf8)
+    var lastWatchedReport: (itemID: String, watched: Bool)?
+
+    func authenticate(_ connection: MediaServerConnection, password: String) async throws -> MediaServerAuthResult {
+        MediaServerAuthResult(userID: "u-1", accessToken: "mock-token-123", serverName: "Home Jellyfin")
+    }
+
+    func authenticateWithAPIKey(_ connection: MediaServerConnection, apiKey: String) async throws -> MediaServerAuthResult {
+        MediaServerAuthResult(userID: "u-1", accessToken: apiKey, serverName: "Home Jellyfin")
+    }
+
+    func listDirectory(_ connection: MediaServerConnection, accessToken: String, parentID: String?) async throws -> MediaServerListing {
+        if parentID == nil {
+            return MediaServerListing(items: [
+                MediaItem(name: "Movies", path: "lib-1", sourceID: connection.id, isDirectory: true)
+            ])
+        }
+        let movie = MediaItem(name: "Dune.2021.mkv", path: "movie-1", sourceID: connection.id, size: Int64(payload.count))
+        return MediaServerListing(
+            items: [movie],
+            metadataByItemID: [movie.id: NFOMetadata(kind: .movie, title: "Dune", year: 2021, rating: 8.2)]
+        )
+    }
+
+    func fileSize(_ connection: MediaServerConnection, accessToken: String, itemID: String) async throws -> Int64 {
+        Int64(payload.count)
+    }
+
+    func readStream(_ connection: MediaServerConnection, accessToken: String, itemID: String, range: Range<Int64>) async throws -> Data {
+        payload.subdata(in: Int(range.lowerBound)..<min(payload.count, Int(range.upperBound)))
+    }
+
+    func reportWatched(_ connection: MediaServerConnection, accessToken: String, itemID: String, watched: Bool) async throws {
+        lastWatchedReport = (itemID, watched)
+    }
+
+    func reportProgress(_ connection: MediaServerConnection, accessToken: String, itemID: String, positionSeconds: Double, isPaused: Bool) async throws { }
 }
 
 private actor CountingSubtitleProvider: SMBFileProviding {

@@ -5,16 +5,45 @@ import FilmLibrary
 import FilmSources
 
 enum AppSection: Hashable, Identifiable {
-    case local, continueWatching, favorites, playlist(UUID), smb(UUID), webdav(UUID)
+    case local, movies, tvShows, continueWatching, favorites, downloads, playlist(UUID), smb(UUID), webdav(UUID), mediaServer(UUID)
     var id: String {
         switch self {
         case .local: "local"
+        case .movies: "movies"
+        case .tvShows: "tvShows"
         case .continueWatching: "continue"
         case .favorites: "favorites"
+        case .downloads: "downloads"
         case .playlist(let id): "playlist:\(id.uuidString)"
         case .smb(let id): id.uuidString
         case .webdav(let id): "webdav:\(id.uuidString)"
+        case .mediaServer(let id): "mediaServer:\(id.uuidString)"
         }
+    }
+}
+
+struct MediaServerDraft: Sendable {
+    var kind: MediaServerKind = .jellyfin
+    var name = ""
+    var baseURL = ""
+    var username = ""
+    var password = ""
+    var apiKey = ""
+    var useAPIKey = false
+
+    var isValid: Bool {
+        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty,
+              components.user == nil, components.password == nil else {
+            return false
+        }
+        if useAPIKey {
+            return !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 
@@ -73,13 +102,19 @@ struct WebDAVConnectionDraft: Sendable {
     var errorMessage: String?
     var playingItem: MediaItem?
     var replayTrigger = UUID()
+    var mediaServerTrail: [(id: String, name: String)] = []
+    var activeDownloadProgress: [String: Double] = [:]
     private(set) var playbackErrorMessage: String?
 
     @ObservationIgnored let library: LibraryStore
     @ObservationIgnored let smb: any SMBFileProviding
     @ObservationIgnored let webdav: any WebDAVFileProviding
+    @ObservationIgnored let mediaServer: any MediaServerProviding
+    @ObservationIgnored let downloadsDirectory: URL
     @ObservationIgnored let credentialsReader: (@MainActor (SMBConnection) throws -> SMBCredentials)?
-    @ObservationIgnored private var browseGeneration = UUID()
+    @ObservationIgnored let mediaServerTokenReader: (@MainActor (MediaServerConnection) throws -> String)?
+    @ObservationIgnored var activeDownloadTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored var browseGeneration = UUID()
     @ObservationIgnored private var stream: SMBStreamingServer?
     @ObservationIgnored private var activeAccess: URL?
     @ObservationIgnored private var queue: [MediaItem] = []
@@ -98,8 +133,12 @@ struct WebDAVConnectionDraft: Sendable {
 
     init(library: LibraryStore? = nil, smb: (any SMBFileProviding)? = nil,
          webdav: (any WebDAVFileProviding)? = nil,
-         credentialsReader: (@MainActor (SMBConnection) throws -> SMBCredentials)? = nil) {
+         mediaServer: (any MediaServerProviding)? = nil,
+         downloadsDirectory: URL? = nil,
+         credentialsReader: (@MainActor (SMBConnection) throws -> SMBCredentials)? = nil,
+         mediaServerTokenReader: (@MainActor (MediaServerConnection) throws -> String)? = nil) {
         self.credentialsReader = credentialsReader
+        self.mediaServerTokenReader = mediaServerTokenReader
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--ui-testing") {
@@ -108,18 +147,25 @@ struct WebDAVConnectionDraft: Sendable {
             let safeSession = session.filter { $0.isLetter || $0.isNumber || $0 == "-" }
             self.library = library ?? LibraryStore(url: FileManager.default.temporaryDirectory
                 .appendingPathComponent("AetherFilmUI-\(safeSession)/library.json"))
+            self.downloadsDirectory = downloadsDirectory ?? FileManager.default.temporaryDirectory
+                .appendingPathComponent("AetherFilmUI-\(safeSession)/Downloads")
             self.smb = smb ?? UIFixtureSMBProvider()
             self.webdav = webdav ?? WebDAVProvider()
+            self.mediaServer = mediaServer ?? JellyfinEmbyProvider()
             self.fixtureMarker = FileManager.default.temporaryDirectory.appendingPathComponent("AetherFilmUI-\(safeSession)/seeded")
         } else {
             self.library = library ?? LibraryStore(url: support.appendingPathComponent("AetherFilm/library.json"))
+            self.downloadsDirectory = downloadsDirectory ?? support.appendingPathComponent("AetherFilm/Downloads")
             self.smb = smb ?? SMBProvider()
             self.webdav = webdav ?? WebDAVProvider()
+            self.mediaServer = mediaServer ?? JellyfinEmbyProvider()
         }
         #else
         self.library = library ?? LibraryStore(url: support.appendingPathComponent("AetherFilm/library.json"))
+        self.downloadsDirectory = downloadsDirectory ?? support.appendingPathComponent("AetherFilm/Downloads")
         self.smb = smb ?? SMBProvider()
         self.webdav = webdav ?? WebDAVProvider()
+        self.mediaServer = mediaServer ?? JellyfinEmbyProvider()
         #endif
     }
 
@@ -128,6 +174,7 @@ struct WebDAVConnectionDraft: Sendable {
     }
     var connections: [SMBConnection] { snapshot.connections }
     var webdavConnections: [WebDAVConnection] { snapshot.webdavConnections }
+    var mediaServerConnections: [MediaServerConnection] { snapshot.mediaServerConnections }
     var playlists: [MediaPlaylist] { snapshot.playlists }
     var selectedConnection: SMBConnection? {
         guard case .smb(let id) = section else { return nil }
@@ -136,6 +183,10 @@ struct WebDAVConnectionDraft: Sendable {
     var selectedWebDAVConnection: WebDAVConnection? {
         guard case .webdav(let id) = section else { return nil }
         return webdavConnections.first { $0.id == id }
+    }
+    var selectedMediaServer: MediaServerConnection? {
+        guard case .mediaServer(let id) = section else { return nil }
+        return mediaServerConnections.first { $0.id == id }
     }
     var selectedPlaylist: MediaPlaylist? {
         guard case .playlist(let id) = section else { return nil }
@@ -177,10 +228,16 @@ struct WebDAVConnectionDraft: Sendable {
         switch section {
         case .local:
             base = localItems
+        case .movies:
+            base = MediaFormats.sorted(organizedLibrary.movies, by: snapshot.sortOrder, ascending: snapshot.sortAscending)
+        case .tvShows:
+            base = organizedLibrary.shows.flatMap(\.allEpisodes)
         case .continueWatching:
             base = continueItems
         case .favorites:
             base = favoriteItems
+        case .downloads:
+            base = downloadedItems
         case .playlist(let id):
             if let playlist = playlists.first(where: { $0.id == id }) {
                 base = items(for: playlist)
@@ -193,6 +250,8 @@ struct WebDAVConnectionDraft: Sendable {
                 by: snapshot.sortOrder,
                 ascending: snapshot.sortAscending
             )
+        case .mediaServer:
+            base = directoryItems.filter { $0.isDirectory || $0.isVideo }
         }
         return MediaFormats.filtered(
             base,
@@ -441,6 +500,7 @@ struct WebDAVConnectionDraft: Sendable {
         browseGeneration = UUID()
         errorMessage = nil
         directoryItems = []
+        mediaServerTrail = []
         if let source = activeRemoteSource {
             let saved = snapshot.nasBrowse[source.id.uuidString]?.lastPath
             currentPath = saved.flatMap { (try? SMBPath.isWithin($0, root: source.rootPath)) == true ? $0 : nil }
@@ -448,6 +508,7 @@ struct WebDAVConnectionDraft: Sendable {
         } else { currentPath = "" }
         isLoading = false
         if activeRemoteSource != nil { await browse(path: currentPath) }
+        else if selectedMediaServer != nil { await browseMediaServer(parentID: nil, folderTitle: nil) }
     }
 
     func browse(path: String) async {
@@ -671,9 +732,16 @@ struct WebDAVConnectionDraft: Sendable {
     }
 
     func play(_ item: MediaItem) async {
-        if item.isDirectory { await browse(path: item.path); return }
+        if item.isDirectory {
+            if selectedMediaServer != nil {
+                await browseMediaServer(parentID: item.path, folderTitle: item.name)
+            } else {
+                await browse(path: item.path)
+            }
+            return
+        }
         queue = displayItems.filter(\.isVideo)
-        if queue.isEmpty {
+        if !queue.contains(where: { $0.id == item.id }) {
             queue = [item]
         }
         playingItem = item
@@ -691,33 +759,71 @@ struct WebDAVConnectionDraft: Sendable {
         await releasePlaybackResources()
         try Task.checkCancellation()
         guard playbackGeneration == generation else { throw CancellationError() }
+        // Prefer verified local offline copy when available so playback works without NAS/network.
+        if let offline = offlineURL(for: item), FileManager.default.fileExists(atPath: offline.path) {
+            return PreparedPlayback(url: offline, sessionID: generation)
+        }
         if let sourceID = item.sourceID {
-            let resolvedConnection: SMBConnection
-            let activeProvider: any SMBFileProviding
-            if let smbConn = connections.first(where: { $0.id == sourceID }) {
-                resolvedConnection = smbConn
-                activeProvider = smb
-            } else if let davConn = webdavConnections.first(where: { $0.id == sourceID }) {
-                resolvedConnection = davConn.asSMBConnection
-                activeProvider = webdav
-            } else {
-                throw FilmError.missingSource
-            }
-            let credentials = try credentials(for: resolvedConnection)
-            let size = try await activeProvider.fileSize(resolvedConnection, credentials: credentials, path: item.path)
-            try Task.checkCancellation()
-            guard playbackGeneration == generation else { throw CancellationError() }
-            let next = SMBStreamingServer(provider: activeProvider, connection: resolvedConnection, credentials: credentials, path: item.path, size: size,
-                onReadFailure: { [weak self] failure in
-                    Task { @MainActor [weak self] in
-                        guard let self, self.isCurrentPlayback(item, sessionID: generation) else { return }
-                        self.rejectAutomaticWatched(item, sessionID: generation)
-                        self.playbackErrorMessage = failure.localizedDescription
-                        await self.flushProgress()
-                        guard self.isCurrentPlayback(item, sessionID: generation) else { return }
-                        await self.stream?.stop()
+            let next: SMBStreamingServer
+            if let serverConn = mediaServerConnections.first(where: { $0.id == sourceID }) {
+                let token = try mediaServerAccessToken(for: serverConn)
+                let size: Int64
+                if let knownSize = item.size, knownSize > 0 {
+                    size = knownSize
+                } else {
+                    size = try await mediaServer.fileSize(serverConn, accessToken: token, itemID: item.path)
+                }
+                try Task.checkCancellation()
+                guard playbackGeneration == generation else { throw CancellationError() }
+                let reader = MediaServerByteRangeReader(
+                    provider: mediaServer,
+                    connection: serverConn,
+                    accessToken: token,
+                    itemID: item.path
+                )
+                next = SMBStreamingServer(
+                    reader: reader,
+                    path: item.name,
+                    size: size,
+                    onReadFailure: { [weak self] failure in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isCurrentPlayback(item, sessionID: generation) else { return }
+                            self.rejectAutomaticWatched(item, sessionID: generation)
+                            self.playbackErrorMessage = failure.localizedDescription
+                            await self.flushProgress()
+                            guard self.isCurrentPlayback(item, sessionID: generation) else { return }
+                            await self.stream?.stop()
+                        }
                     }
-                })
+                )
+            } else {
+                let resolvedConnection: SMBConnection
+                let activeProvider: any SMBFileProviding
+                if let smbConn = connections.first(where: { $0.id == sourceID }) {
+                    resolvedConnection = smbConn
+                    activeProvider = smb
+                } else if let davConn = webdavConnections.first(where: { $0.id == sourceID }) {
+                    resolvedConnection = davConn.asSMBConnection
+                    activeProvider = webdav
+                } else {
+                    throw FilmError.missingSource
+                }
+                let credentials = try credentials(for: resolvedConnection)
+                let size = try await activeProvider.fileSize(resolvedConnection, credentials: credentials, path: item.path)
+                try Task.checkCancellation()
+                guard playbackGeneration == generation else { throw CancellationError() }
+                next = SMBStreamingServer(provider: activeProvider, connection: resolvedConnection, credentials: credentials, path: item.path, size: size,
+                    onReadFailure: { [weak self] failure in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isCurrentPlayback(item, sessionID: generation) else { return }
+                            self.rejectAutomaticWatched(item, sessionID: generation)
+                            self.playbackErrorMessage = failure.localizedDescription
+                            await self.flushProgress()
+                            guard self.isCurrentPlayback(item, sessionID: generation) else { return }
+                            await self.stream?.stop()
+                        }
+                    })
+            }
             do {
                 let url = try await next.start()
                 try Task.checkCancellation()
@@ -865,7 +971,8 @@ struct WebDAVConnectionDraft: Sendable {
         guard position.isFinite, duration.isFinite, duration > 0 else { return }
         if let sourceID = item.sourceID,
            !connections.contains(where: { $0.id == sourceID }),
-           !webdavConnections.contains(where: { $0.id == sourceID }) { return }
+           !webdavConnections.contains(where: { $0.id == sourceID }),
+           !mediaServerConnections.contains(where: { $0.id == sourceID }) { return }
         let wasWatched = snapshot.progress[item.id]?.isWatched ?? false
         let next = PlaybackProgress(itemID: item.id, position: position, duration: duration,
             isWatched: wasWatched,

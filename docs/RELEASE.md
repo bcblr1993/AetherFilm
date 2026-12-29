@@ -1,3 +1,25 @@
+## Release v1.1.0 / build 11 (2026-12-29)
+
+对标 Infuse Pro 全套核心能力的新正式版本 **AetherFilm v1.1.0 (build 11)**，面向 Apple Silicon Mac（macOS 26.0+）公开发布（iOS 26.0+ 同步完成归档构建与模拟器全量播放/UI 回归，物理真机验收按 macOS-first 节奏保持透明披露）。
+
+- **核心新增能力**：
+  - **Jellyfin / Emby 媒体服务器直连模式**：支持账号密码或 API Key 登录，视图 / 剧集 / 季目录逐级导航，自动提取服务器影片简介/评分/时长/类型元数据，通过本地安全回环代理（`MediaServerByteRangeReader` + `SMBStreamingServer`）实现原画直出且访问令牌永不出现在播放 URL 或日志中，支持播放完成自动同步已看状态。
+  - **侧车 `.nfo` 解析、影片详情页与智能媒体库**：支持 Kodi / Emby / Jellyfin 标准 `.nfo`（`<movie>` / `<episodedetails>` / `<tvshow>`）解析；新增原生 Liquid Glass「影片详情」页（简介、评分、演职员、技术徽章、播放/收藏/已看/离线缓存入口）；侧栏与源菜单新增「电影」与按季/集自动分组的「剧集」智能视图。
+  - **离线下载队列与本地优先播放**：支持从 SMB、WebDAV 与 Jellyfin/Emby 离线下载影片到本地缓存目录，带实时进度与取消能力，播放时自动优先本地离线副本；删除离线副本绝不触碰远端原文件。
+  - **Infuse Pro 专业播放控制与系统媒体集成**：新增画面调色（亮度/对比度/饱和度/伽马/色相与一键重置）、去隔行（自动/关闭/Yadif）、音量增益（100%–200%）、A-B 复读区间、睡眠定时（15/30/45/60 分钟或播完本集）、自定义跳过片头时长（30–120 秒）、逐帧步进、实时播放统计信息浮层（分辨率/解码显示丢帧/码率/倍速/增益）、系统 `MPNowPlayingInfoCenter` / `MPRemoteCommandCenter` 媒体键与控制中心集成，以及 macOS 窗口置顶播放。
+  - **媒体库 JSON 备份导出与无损合并**：保持 `LibrarySnapshot` `schema = 1` 向后兼容 `v0.1.0` / `v1.0.0`，支持一键导出不含密码/机器本地路径的媒体库备份并安全合并导入。
+- **验证摘要（详见 [TEST_MATRIX.md](TEST_MATRIX.md)）**：
+  - `scripts/tests`: **16/16 通过**；`AetherFilmKit`: **99/99 通过**（含真实 Impacket SMB2 集成测试 **5/5**）。
+  - `AetherFilmPlaybackTests-macOS`（真实 SMB2 流式）: **76 通过 / 0 失败 / 1 私人 NAS 条件跳过**（含 `AppStoreTests` **30/30**）。
+  - `AetherFilmPlaybackTests-iOS`（iPhone Air / iOS 27.0 模拟器 + 真实 SMB2）: **83 通过 / 0 失败 / 1 私人 NAS 条件跳过**。
+  - `AetherFilmUITests-iOS`: 完整回归 **28 通过 / 1 失败 / 1 预期跳过** + 调整 `PlayerInspectorSheet` 分组顺序后专项复测 **2/2 通过**（29/29 可执行用例全部通过，无障碍描述审计通过，新版表单与详情页截图视觉自检通过）。
+  - **显式披露外部未测项**：物理 iPhone 真机播放、人工听音与口语 VoiceOver、以及独立 Tart VM 桌面 UI 自动化回归未在本次发布内宣称通过，继续保持透明披露。
+- **打包与公证产物**：
+  - `AetherFilm-1.1.0-macos-arm64.dmg`：SHA256 `153dec3c5b42e4d28a3e7c43ffa1c02dceef58f4e65797e45062fe72fae0ffa0`，App 与 DMG 均通过 Apple 公证 `Accepted`、票据装订及只读挂载校验（记录：`artifacts/notarization-1.1.0.a6q1Vv`）。
+  - 随附 LGPL 对应源码归档 `AetherFilm-v1.1.0-corresponding-source.tar.gz` 与 `SHA256SUMS.txt`；同步构建验证 iOS 签名归档 `AetherFilm-iOS.xcarchive`。
+
+---
+
 ## Release v1.0.0 / build 10 (2026-12-02)
 
 首个正式主版本 **AetherFilm v1.0.0 (build 10)**，面向 Apple Silicon Mac（macOS 26.0+）公开发布（iOS 26.0+ 同步构建并完成模拟器回归，真机验收按 macOS-first 节奏延后）。

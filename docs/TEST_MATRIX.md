@@ -1,3 +1,16 @@
+## 2026-12-29：AetherFilm v1.1.0 (build 11) 对标 Infuse Pro 功能对齐与 TDD 发布回归
+
+- **Python 脚本测试** (`python3 -B -m unittest discover -s scripts/tests -p "test_*.py" -v`): **16/16 通过**。
+- **`AetherFilmKit` 共享 Swift 包** (`swift test --package-path Packages/AetherFilmKit`): **99/99 通过，0 失败**（`FilmDomainTests` + `NASEndpointTests` + `MediaServerAndNFOTests` **25/25**，`FilmLibraryTests` + `LibraryStoreV11Tests` **10/10**，`FilmSourcesTests` + `JellyfinEmbyProviderTests` **64/64**，真实 Impacket SMB2 集成测试 **5/5 通过**）。
+- **macOS 本地与播放回归** (`AetherFilmPlaybackTests-macOS`, `arm64`, 真实 Impacket SMB2 流式夹具): **76 通过 / 0 失败 / 1 私人 NAS 条件跳过**（共 77 项用例，`222.321s`，包含新增的 `AppStoreTests` **30/30**，覆盖 Jellyfin/Emby 直连与本地安全代理、离线下载优先本地播放、侧车 `.nfo` 解析与智能剧集分组、媒体库 JSON 备份合并，以及 `FilmPlayer` 画面调色/去隔行/音量增益 200%/A-B 复读/统计信息测试）。
+- **iOS 27.0 模拟器 (`iPhone Air`, `arm64`)**：
+  - `AetherFilmPlaybackTests-iOS`（完整播放 / 持久化 / 真实 SMB2 流式回归套件）：**83 通过 / 0 失败 / 1 私人 NAS 条件跳过**（共 84 项用例，`216.447s`）。
+  - `AetherFilmUITests-iOS`（完整 UI 与无障碍描述审计套件）：首轮 **28 通过 / 1 失败 / 1 预期跳过**（`testReducedTransparencyKeepsControlsReadable`）；唯一回归点为 `PlayerInspectorSheet` 顶部新增「定时与复读」控件后将「关闭字幕」推至首屏以下，将该分组调整至字幕区下方后专项复测 `testPlaybackRateAndSettingsCanReturnToVideo` 与 `testPlaybackAspectRatioAudioDelayAndRepeatSettings` **2/2 通过**，新增的 `testMediaServerSheetValidationAndCancel`、`testMediaDetailSheetAndSmartLibrarySections` 与 `testAccessibilityDescriptions` 均通过，并完成新版「影片详情」与「连接 Jellyfin / Emby」真实截图视觉自检。
+- **双平台 Release 构建与签名公证**：
+  - `AetherFilm-1.1.0-macos-arm64.dmg`（`1.1.0` / `build 11`）：`Developer ID Application: YanNan Chen (5984KQD4D7)`（`A262D2E9F7BA8FBED0BB706D421AB0D5D6E86403`）严格签名，Apple Notary Service（`AetherRoute-Notary`）App 与 DMG 双阶段公证 `Accepted` 并完成票据装订与只读挂载校验（SHA256 `153dec3c5b42e4d28a3e7c43ffa1c02dceef58f4e65797e45062fe72fae0ffa0`，记录保留于 `artifacts/notarization-1.1.0.a6q1Vv`）。
+  - `AetherFilm-iOS.xcarchive`（`1.1.0` / `build 11`）：签名归档构建通过（`** ARCHIVE SUCCEEDED **`）。
+  - **显式披露未宣称的外部人工门禁**：物理 iPhone 真机播放、人工听音与口语 VoiceOver、以及独立 macOS VM 桌面 UI 自动化验收保持明确披露，不以模拟器或本机单端结果替代。
+
 ## 2026-12-02：AetherFilm v1.0.0 (build 10) 全量重构与发布验收矩阵
 
 - **Python 脚本测试** (`python3 -B -m unittest discover -s scripts/tests`): **16/16 通过**。

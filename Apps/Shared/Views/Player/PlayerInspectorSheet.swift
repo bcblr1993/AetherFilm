@@ -16,6 +16,9 @@ struct PlayerInspectorSheet: View {
     let store: AppStore
     let player: FilmPlayer
     let subtitles: [MediaItem]
+    @Binding var sleepTimer: SleepTimerPreset
+    @Binding var showingStatsOverlay: Bool
+    let sleepRemainingText: String?
     let onDismiss: () -> Void
     let onSelectExternalSubtitle: (MediaItem) -> Void
     let onImportSubtitle: () -> Void
@@ -76,6 +79,9 @@ struct PlayerInspectorSheet: View {
                     }
                     if showsSubtitleSection {
                         subtitleSection
+                    }
+                    if showsPlaybackSection {
+                        playbackToolsSection
                     }
                     if selectedTab == .all || selectedTab == .playback, !player.chapters.isEmpty {
                         chaptersSection
@@ -149,8 +155,8 @@ struct PlayerInspectorSheet: View {
             }
             .accessibilityIdentifier("player.skipInterval")
 
-            Button("跳过片头 (+85 秒)") {
-                player.skipIntro(seconds: 85)
+            Button("跳过片头 (+\(Int(store.snapshot.introSkipDuration.rounded())) 秒)") {
+                player.skipIntro(seconds: store.snapshot.introSkipDuration)
                 onDismiss()
             }
             .disabled(!(player.isSeekable && player.duration > 0))
@@ -159,6 +165,58 @@ struct PlayerInspectorSheet: View {
             Text("按当前列表的顺序连续播放。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    private var playbackToolsSection: some View {
+        Section("定时与复读") {
+            Picker("跳过片头秒数", selection: Binding(
+                get: { store.snapshot.introSkipDuration },
+                set: { seconds in Task { await store.setIntroSkipDuration(seconds) } }
+            )) {
+                Text("30 秒").tag(30.0)
+                Text("60 秒").tag(60.0)
+                Text("85 秒").tag(85.0)
+                Text("90 秒").tag(90.0)
+                Text("120 秒").tag(120.0)
+            }
+            .accessibilityIdentifier("player.introSkipDuration")
+
+            Picker("睡眠定时", selection: $sleepTimer) {
+                ForEach(SleepTimerPreset.allCases) { preset in
+                    Text(preset.label).tag(preset)
+                }
+            }
+            .accessibilityIdentifier("player.sleepTimer")
+
+            if let sleepRemainingText {
+                LabeledContent("定时剩余", value: sleepRemainingText)
+                    .monospacedDigit()
+            }
+
+            HStack {
+                Button(player.abLoop.pointA != nil ? "A: \(AppStore.formatPlaybackTime(player.abLoop.pointA ?? 0))" : "设起点 A") {
+                    player.setABLoopPointA()
+                }
+                .disabled(!(player.isSeekable && player.duration > 0))
+                .accessibilityIdentifier("player.abLoopA")
+
+                Spacer()
+
+                Button(player.abLoop.pointB != nil ? "B: \(AppStore.formatPlaybackTime(player.abLoop.pointB ?? 0))" : "设终点 B") {
+                    player.setABLoopPointB()
+                }
+                .disabled(!(player.isSeekable && player.duration > 0 && player.abLoop.pointA != nil))
+                .accessibilityIdentifier("player.abLoopB")
+
+                if player.abLoop.pointA != nil || player.abLoop.pointB != nil {
+                    Spacer()
+                    Button("清除 A-B", role: .destructive) {
+                        player.clearABLoop()
+                    }
+                    .accessibilityIdentifier("player.abLoopClear")
+                }
+            }
         }
     }
 
@@ -328,6 +386,16 @@ struct PlayerInspectorSheet: View {
             }
             .accessibilityIdentifier("player.aspectMode")
 
+            Picker("去隔行", selection: Binding(
+                get: { player.deinterlaceMode },
+                set: { player.setDeinterlaceMode($0) }
+            )) {
+                ForEach(DeinterlaceMode.allCases, id: \.self) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .accessibilityIdentifier("player.deinterlace")
+
             Toggle("静音", isOn: Binding(
                 get: { player.isMuted },
                 set: { player.setMuted($0) }
@@ -352,6 +420,101 @@ struct PlayerInspectorSheet: View {
                 )
                 .accessibilityLabel("音量")
             }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("音量增益")
+                    Spacer()
+                    Text("\(Int((player.volumeBoost * 100).rounded()))%")
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                .accessibilityHidden(true)
+                Slider(
+                    value: Binding(
+                        get: { Double(player.volumeBoost) },
+                        set: { player.setVolumeBoost(Float($0)) }
+                    ),
+                    in: 1.0...2.0,
+                    step: 0.1
+                )
+                .accessibilityLabel("音量增益")
+                .accessibilityIdentifier("player.volumeBoost")
+            }
+
+            DisclosureGroup("画面调色") {
+                adjustmentSlider("亮度", value: Binding(
+                    get: { Double(player.videoAdjustments.brightness) },
+                    set: {
+                        var next = player.videoAdjustments
+                        next.brightness = Float($0)
+                        player.setVideoAdjustments(next)
+                    }
+                ), range: 0.2...2.0)
+
+                adjustmentSlider("对比度", value: Binding(
+                    get: { Double(player.videoAdjustments.contrast) },
+                    set: {
+                        var next = player.videoAdjustments
+                        next.contrast = Float($0)
+                        player.setVideoAdjustments(next)
+                    }
+                ), range: 0.2...2.0)
+
+                adjustmentSlider("饱和度", value: Binding(
+                    get: { Double(player.videoAdjustments.saturation) },
+                    set: {
+                        var next = player.videoAdjustments
+                        next.saturation = Float($0)
+                        player.setVideoAdjustments(next)
+                    }
+                ), range: 0.0...3.0)
+
+                adjustmentSlider("伽马", value: Binding(
+                    get: { Double(player.videoAdjustments.gamma) },
+                    set: {
+                        var next = player.videoAdjustments
+                        next.gamma = Float($0)
+                        player.setVideoAdjustments(next)
+                    }
+                ), range: 0.2...3.0)
+
+                if !player.videoAdjustments.isDefault {
+                    Button("重置画面调色") {
+                        player.resetVideoAdjustments()
+                    }
+                    .accessibilityIdentifier("player.resetAdjustments")
+                }
+            }
+            .accessibilityIdentifier("player.colorAdjustments")
+
+            HStack {
+                Button("上一帧") { player.stepBackwardFrame() }
+                    .disabled(!(player.isSeekable && player.duration > 0))
+                    .accessibilityIdentifier("player.stepBackward")
+                Spacer()
+                Button("下一帧") { player.stepForwardFrame() }
+                    .disabled(!(player.isSeekable && player.duration > 0))
+                    .accessibilityIdentifier("player.stepForward")
+            }
+
+            Toggle("显示播放统计信息", isOn: $showingStatsOverlay)
+                .accessibilityIdentifier("player.toggleStats")
+        }
+    }
+
+    private func adjustmentSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text(String(format: "%.2f", value.wrappedValue))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityHidden(true)
+            Slider(value: value, in: range)
+                .accessibilityLabel(title)
         }
     }
 

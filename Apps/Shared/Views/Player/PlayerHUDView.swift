@@ -7,8 +7,10 @@ import AppKit
 struct PlayerHeaderHUD: View {
     let item: MediaItem
     let queueCount: Int
+    var isPinnedOnTop: Bool = false
     let onClose: () -> Void
     var onLock: () -> Void = {}
+    var onTogglePin: () -> Void = {}
     let onOpenQueue: () -> Void
     let onOpenOptions: () -> Void
 
@@ -62,6 +64,16 @@ struct PlayerHeaderHUD: View {
                 .buttonStyle(.glass)
                 .accessibilityLabel("锁定触控")
                 .accessibilityIdentifier("player.lock")
+                #else
+                Button(action: onTogglePin) {
+                    Image(systemName: isPinnedOnTop ? "pin.fill" : "pin")
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.glass)
+                .help(isPinnedOnTop ? "取消窗口置顶" : "窗口置顶播放")
+                .accessibilityLabel(isPinnedOnTop ? "取消窗口置顶" : "窗口置顶播放")
+                .accessibilityIdentifier("player.pinOnTop")
                 #endif
 
                 Button(action: onOpenQueue) {
@@ -93,6 +105,7 @@ struct PlayerHeaderHUD: View {
 
 struct PlayerContextualPillsView: View {
     let showSkipIntro: Bool
+    var introSkipSeconds: Int = 85
     let nextUpItem: MediaItem?
     let onSkipIntro: () -> Void
     let onPlayNextUp: (MediaItem) -> Void
@@ -105,7 +118,7 @@ struct PlayerContextualPillsView: View {
                 HStack(spacing: 10) {
                     if showSkipIntro {
                         Button(action: onSkipIntro) {
-                            Label("跳过片头 +85s", systemImage: "forward.end.alt.fill")
+                            Label("跳过片头 +\(introSkipSeconds)s", systemImage: "forward.end.alt.fill")
                                 .font(.subheadline.weight(.semibold))
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 14)
@@ -113,7 +126,7 @@ struct PlayerContextualPillsView: View {
                         }
                         .buttonStyle(.plain)
                         .modifier(PlayerGlassSurface(cornerRadius: 18, reduceTransparency: reduceTransparency))
-                        .accessibilityLabel("跳过片头 85 秒")
+                        .accessibilityLabel("跳过片头 \(introSkipSeconds) 秒")
                         .accessibilityIdentifier("player.floatingSkipIntro")
                     }
 

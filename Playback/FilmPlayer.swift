@@ -26,6 +26,7 @@ public final class FilmPlayer: NSObject {
     public private(set) var subtitleErrorMessage: String?
     public private(set) var rate: Float = 1
     public private(set) var volume: Float = 1
+    public private(set) var volumeBoost: Float = 1
     public private(set) var isSeekable = false
     public private(set) var audioTracks: [PlayerTrack] = []
     public private(set) var subtitleTracks: [PlayerTrack] = []
@@ -38,6 +39,9 @@ public final class FilmPlayer: NSObject {
     public private(set) var isMuted = false
     public private(set) var fillsScreen = false
     public private(set) var aspectMode: VideoAspectMode = .fit
+    public private(set) var videoAdjustments: VideoAdjustments = .standard
+    public private(set) var deinterlaceMode: DeinterlaceMode = .auto
+    public private(set) var abLoop = ABLoopState()
 
     @ObservationIgnored public var onProgress: (@MainActor (Double, Double, Bool) -> Void)?
     @ObservationIgnored public var onPlaybackSessionStarted: (@MainActor () -> Void)?
@@ -245,6 +249,7 @@ public final class FilmPlayer: NSObject {
         if let previousURL = currentMediaURL, previousURL != url {
             subtitleDelay = 0
             audioDelay = 0
+            abLoop = ABLoopState()
         }
         currentMediaURL = url
         pendingSeek = startAt.isFinite && startAt > 0 ? startAt : nil
@@ -355,10 +360,127 @@ public final class FilmPlayer: NSObject {
     public func setVolume(_ newVolume: Float) {
         guard newVolume.isFinite else { return }
         volume = min(1, max(0, newVolume))
-        engine?.audio?.volume = Int32((volume * 100).rounded())
+        applyEffectiveVolume()
         if volume > 0 && isMuted {
             setMuted(false)
         }
+    }
+
+    public func setVolumeBoost(_ boost: Float) {
+        guard boost.isFinite else { return }
+        volumeBoost = min(2.0, max(1.0, boost))
+        applyEffectiveVolume()
+    }
+
+    private func applyEffectiveVolume() {
+        let effective = Int32((volume * volumeBoost * 100).rounded())
+        engine?.audio?.volume = max(0, min(200, effective))
+    }
+
+    public func setVideoAdjustments(_ adjustments: VideoAdjustments) {
+        videoAdjustments = adjustments
+        applyVideoAdjustments()
+    }
+
+    public func resetVideoAdjustments() {
+        videoAdjustments = .standard
+        applyVideoAdjustments()
+    }
+
+    private func applyVideoAdjustments() {
+        guard let filter = engine?.adjustFilter else { return }
+        if videoAdjustments.isDefault {
+            filter.isEnabled = false
+            return
+        }
+        filter.isEnabled = true
+        filter.brightness.value = NSNumber(value: videoAdjustments.brightness)
+        filter.contrast.value = NSNumber(value: videoAdjustments.contrast)
+        filter.saturation.value = NSNumber(value: videoAdjustments.saturation)
+        filter.gamma.value = NSNumber(value: videoAdjustments.gamma)
+        filter.hue.value = NSNumber(value: videoAdjustments.hue)
+    }
+
+    public func setDeinterlaceMode(_ mode: DeinterlaceMode) {
+        deinterlaceMode = mode
+        applyDeinterlaceMode()
+    }
+
+    private func applyDeinterlaceMode() {
+        guard let engine else { return }
+        switch deinterlaceMode {
+        case .auto:
+            engine.setDeinterlace(.auto, withFilter: "yadif")
+        case .off:
+            engine.setDeinterlace(.off, withFilter: "")
+        case .on:
+            engine.setDeinterlace(.on, withFilter: "yadif")
+        }
+    }
+
+    public func setABLoopPointA(_ seconds: Double? = nil) {
+        let point = max(0, seconds ?? position)
+        guard point.isFinite else { return }
+        if let existingB = abLoop.pointB, existingB <= point {
+            abLoop = ABLoopState(pointA: point, pointB: nil)
+            engine?.resetABLoop()
+        } else {
+            abLoop.pointA = point
+            applyABLoop()
+        }
+    }
+
+    public func setABLoopPointB(_ seconds: Double? = nil) {
+        let point = max(0, seconds ?? position)
+        guard point.isFinite else { return }
+        let start = abLoop.pointA ?? 0
+        guard point > start else { return }
+        abLoop = ABLoopState(pointA: start, pointB: point)
+        applyABLoop()
+    }
+
+    public func clearABLoop() {
+        abLoop = ABLoopState()
+        engine?.resetABLoop()
+    }
+
+    private func applyABLoop() {
+        guard let engine else { return }
+        if let a = abLoop.pointA, let b = abLoop.pointB, b > a {
+            let from = VLCTime(int: Int32(min(Double(Int32.max), a * 1_000)))
+            let to = VLCTime(int: Int32(min(Double(Int32.max), b * 1_000)))
+            _ = engine.setABLoopFrom(from, to: to)
+        } else {
+            engine.resetABLoop()
+        }
+    }
+
+    public func stepForwardFrame() {
+        engine?.gotoNextFrame()
+    }
+
+    public func stepBackwardFrame() {
+        engine?.gotoPreviousFrame()
+    }
+
+    public var playbackStatistics: PlaybackStatistics {
+        let stats = engine?.media?.statistics
+        let size = engine?.videoSize ?? .zero
+        return PlaybackStatistics(
+            videoWidth: Int(size.width.rounded()),
+            videoHeight: Int(size.height.rounded()),
+            decodedVideoFrames: stats?.decodedVideo ?? 0,
+            displayedVideoFrames: stats?.displayedPictures ?? 0,
+            lostPictures: stats?.lostPictures ?? 0,
+            decodedAudioBuffers: stats?.decodedAudio ?? 0,
+            playedAudioBuffers: stats?.playedAudioBuffers ?? 0,
+            inputBitrateKbps: Double(stats?.inputBitrate ?? 0) * 8_000,
+            demuxBitrateKbps: Double(stats?.demuxBitrate ?? 0) * 8_000,
+            rate: rate,
+            volumeBoost: volumeBoost,
+            aspectMode: aspectMode,
+            deinterlaceMode: deinterlaceMode
+        )
     }
 
     public func setMuted(_ muted: Bool) {
@@ -671,12 +793,15 @@ public final class FilmPlayer: NSObject {
         if didBackendStop { replaceFinishedEngine() }
         guard let engine else { return }
         engine.rate = rate
-        engine.audio?.volume = Int32((volume * 100).rounded())
+        applyEffectiveVolume()
         engine.audio?.isMuted = isMuted
         engine.currentAudioPlaybackDelay = Int(audioDelay * 1_000_000)
         engine.currentVideoSubTitleDelay = Int(subtitleDelay * 1_000_000)
         engine.currentSubTitleFontScale = subtitleScale
         applyVideoGeometry()
+        applyVideoAdjustments()
+        applyDeinterlaceMode()
+        applyABLoop()
         #if os(iOS)
         requestAudioActivation(for: engine)
         #else

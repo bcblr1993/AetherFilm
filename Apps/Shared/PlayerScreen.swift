@@ -27,6 +27,14 @@ struct PlayerScreen: View {
     @State private var controlsVisible = true
     @State private var controlsInteraction = 0
     @State private var showsRemainingTime = false
+    @State private var showingStatsOverlay = false
+    @State private var sleepTimer: SleepTimerPreset = .off
+    @State private var sleepDeadline: Date?
+    @State private var sleepRemainingText: String?
+    @State private var nowPlaying = NowPlayingCoordinator()
+    #if os(macOS)
+    @State private var isPinnedOnTop = false
+    #endif
     #if os(iOS)
     @State private var gestureBrightness: CGFloat?
     @State private var isTouchLocked = false
@@ -64,6 +72,9 @@ struct PlayerScreen: View {
                     store: store,
                     player: player,
                     subtitles: subtitles,
+                    sleepTimer: $sleepTimer,
+                    showingStatsOverlay: $showingStatsOverlay,
+                    sleepRemainingText: sleepRemainingText,
                     onDismiss: { showingOptions = false },
                     onSelectExternalSubtitle: loadExternalSubtitle,
                     onImportSubtitle: { showingSubtitlePicker = true }
@@ -180,12 +191,41 @@ struct PlayerScreen: View {
                     }
                     #else
                     playbackControls { headerHUD }
+                    if showingStatsOverlay {
+                        HStack {
+                            PlaybackStatsOverlay(
+                                stats: player.playbackStatistics,
+                                abLoop: player.abLoop,
+                                sleepRemainingText: sleepRemainingText,
+                                onClose: { showingStatsOverlay = false }
+                            )
+                            Spacer()
+                        }
+                    }
                     Spacer()
                     statusOverlay
                     playbackControls { bottomStack(availableWidth: max(0, geometry.size.width - 32)) }
                     #endif
                 }
                 .padding(16)
+                #if os(iOS)
+                if showingStatsOverlay && !isTouchLocked {
+                    VStack {
+                        HStack {
+                            PlaybackStatsOverlay(
+                                stats: player.playbackStatistics,
+                                abLoop: player.abLoop,
+                                sleepRemainingText: sleepRemainingText,
+                                onClose: { showingStatsOverlay = false }
+                            )
+                            Spacer()
+                        }
+                        Spacer()
+                    }
+                    .padding(.top, 84)
+                    .padding(.horizontal, 16)
+                }
+                #endif
             }
         }
     }
@@ -194,8 +234,10 @@ struct PlayerScreen: View {
         PlayerHeaderHUD(
             item: item,
             queueCount: store.playbackQueue.count,
+            isPinnedOnTop: pinnedOnTopState,
             onClose: closePlayer,
             onLock: lockTouchControls,
+            onTogglePin: togglePinOnTop,
             onOpenQueue: {
                 revealControls()
                 showingQueue = true
@@ -225,6 +267,7 @@ struct PlayerScreen: View {
                     duration: player.duration,
                     isSeekable: player.isSeekable
                 ),
+                introSkipSeconds: Int(store.snapshot.introSkipDuration.rounded()),
                 nextUpItem: store.nextUpBannerItem(
                     for: item,
                     position: player.position,
@@ -233,8 +276,9 @@ struct PlayerScreen: View {
                 onSkipIntro: {
                     revealControls()
                     guard canSeek else { return }
-                    player.skipIntro(seconds: 85)
-                    showTransientFeedback(.skip(seconds: 85))
+                    let introSeconds = store.snapshot.introSkipDuration
+                    player.skipIntro(seconds: introSeconds)
+                    showTransientFeedback(.skip(seconds: introSeconds))
                 },
                 onPlayNextUp: selectQueueItem
             )
@@ -285,6 +329,22 @@ struct PlayerScreen: View {
         #if os(iOS)
         isTouchLocked = true
         revealControls()
+        #endif
+    }
+
+    private var pinnedOnTopState: Bool {
+        #if os(macOS)
+        isPinnedOnTop
+        #else
+        false
+        #endif
+    }
+
+    private func togglePinOnTop() {
+        #if os(macOS)
+        isPinnedOnTop.toggle()
+        NSApp.keyWindow?.level = isPinnedOnTop ? .floating : .normal
+        showTransientFeedback(.message(icon: isPinnedOnTop ? "pin.fill" : "pin.slash", text: isPinnedOnTop ? "窗口已置顶" : "已取消置顶"))
         #endif
     }
 
@@ -341,13 +401,58 @@ struct PlayerScreen: View {
             .onChange(of: store.replayTrigger) { _, _ in
                 Task { await open() }
             }
+            .onChange(of: sleepTimer) { _, preset in
+                if let duration = preset.durationSeconds {
+                    sleepDeadline = Date().addingTimeInterval(duration)
+                    sleepRemainingText = AppStore.formatPlaybackTime(duration)
+                } else {
+                    sleepDeadline = nil
+                    sleepRemainingText = preset == .endOfVideo ? "播完本集后暂停" : nil
+                }
+            }
+            .task(id: sleepTimer) {
+                guard sleepTimer.durationSeconds != nil else { return }
+                while !Task.isCancelled, let deadline = sleepDeadline {
+                    let remaining = deadline.timeIntervalSinceNow
+                    if remaining <= 0 {
+                        player.pause()
+                        sleepTimer = .off
+                        sleepDeadline = nil
+                        sleepRemainingText = nil
+                        showTransientFeedback(.message(icon: "moon.zzz.fill", text: "睡眠定时已到达，已暂停"))
+                        break
+                    }
+                    sleepRemainingText = AppStore.formatPlaybackTime(remaining)
+                    do { try await Task.sleep(for: .seconds(1)) } catch { break }
+                }
+            }
             .task(id: "\(controlsInteraction)-\(player.isPlaying)-\(showingOptions)-\(showingQueue)-\(isScrubbing)-\(voiceOverEnabled)-\(player.seekStatus != nil)") {
                 guard player.isPlaying, player.seekStatus == nil, !showingOptions, !showingQueue, !isScrubbing, !voiceOverEnabled else { return }
                 do { try await Task.sleep(for: .seconds(4)) } catch { return }
                 guard !Task.isCancelled, player.isPlaying, player.seekStatus == nil, openingError == nil, store.playbackErrorMessage == nil, player.errorMessage == nil else { return }
                 withAnimation(.easeInOut(duration: 0.2)) { controlsVisible = false }
             }
-            .onChange(of: player.isPlaying) { _, playing in if !playing { revealControls() } }
+            .onChange(of: player.position) { _, _ in
+                nowPlaying.update(
+                    title: item.metadata.cleanTitle,
+                    subtitle: item.metadata.episodeCode,
+                    position: player.position,
+                    duration: player.duration,
+                    rate: player.rate,
+                    isPlaying: player.isPlaying
+                )
+            }
+            .onChange(of: player.isPlaying) { _, playing in
+                if !playing { revealControls() }
+                nowPlaying.update(
+                    title: item.metadata.cleanTitle,
+                    subtitle: item.metadata.episodeCode,
+                    position: player.position,
+                    duration: player.duration,
+                    rate: player.rate,
+                    isPlaying: playing
+                )
+            }
             .onChange(of: player.seekStatus) { _, status in if status != nil { revealControls() } }
             .onChange(of: player.errorMessage) { _, message in if message != nil { revealControls() } }
             .onChange(of: store.playbackErrorMessage) { _, message in
@@ -371,6 +476,13 @@ struct PlayerScreen: View {
         guard store.playingItem?.id == item.id else { return }
         let sessionID = playbackSessionID
         feedbackDismissTask?.cancel()
+        nowPlaying.deactivate()
+        #if os(macOS)
+        if isPinnedOnTop {
+            NSApp.keyWindow?.level = .normal
+            isPinnedOnTop = false
+        }
+        #endif
         player.stop()
         store.playingItem = nil
         #if os(iOS)
@@ -409,6 +521,13 @@ struct PlayerScreen: View {
     private func stopPlaybackOnDisappear() {
         let sessionID = playbackSessionID
         feedbackDismissTask?.cancel()
+        nowPlaying.deactivate()
+        #if os(macOS)
+        if isPinnedOnTop {
+            NSApp.keyWindow?.level = .normal
+            isPinnedOnTop = false
+        }
+        #endif
         player.stop()
         Task {
             await store.flushProgress()
@@ -467,7 +586,33 @@ struct PlayerScreen: View {
             }
             player.onPlaybackFailure = { store.rejectAutomaticWatched(item, sessionID: sessionID) }
             player.completionValidator = { await store.canCompletePlayback(after: item, sessionID: sessionID) }
-            player.onEnded = { Task { await store.completePlayback(after: item, sessionID: sessionID) } }
+            player.onEnded = {
+                Task {
+                    await store.syncMediaServerWatched(item, watched: true)
+                    if sleepTimer == .endOfVideo {
+                        sleepTimer = .off
+                        sleepRemainingText = nil
+                        await store.flushProgress()
+                        return
+                    }
+                    await store.completePlayback(after: item, sessionID: sessionID)
+                }
+            }
+            nowPlaying.activate(
+                skipInterval: skipStep,
+                hasNext: store.nextItem(after: item) != nil,
+                hasPrevious: store.previousItem(before: item) != nil,
+                handlers: NowPlayingCoordinator.Handlers(
+                    play: { player.play() },
+                    pause: { player.pause() },
+                    togglePlayPause: { player.toggle() },
+                    skipForward: { delta in if canSeek { player.seek(player.position + delta) } },
+                    skipBackward: { delta in if canSeek { player.seek(player.position - delta) } },
+                    seek: { target in if canSeek { player.seek(target) } },
+                    nextTrack: { Task { await store.playNext(after: item) } },
+                    previousTrack: { Task { await store.playPrevious(before: item) } }
+                )
+            )
             player.load(url: source.url, startAt: store.progress(for: item)?.resumePosition ?? 0)
             subtitles = (try? await store.subtitleCandidates(for: item)) ?? []
             try Task.checkCancellation()

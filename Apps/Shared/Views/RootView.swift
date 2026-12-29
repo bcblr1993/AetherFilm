@@ -8,17 +8,23 @@ struct RootView: View {
     @State private var showingImporter = false
     @State private var showingSMBConnection = false
     @State private var showingWebDAVConnection = false
+    @State private var showingMediaServerConnection = false
     @State private var showingDirectStream = false
     @State private var showingNewPlaylist = false
     @State private var newPlaylistName = ""
     @State private var playlistToRename: MediaPlaylist?
     @State private var renamePlaylistName = ""
+    @State private var inspectedItem: MediaItem?
+    @State private var showingBackupImporter = false
+    @State private var backupExportDocument: LibraryBackupDocument?
+    @State private var showingBackupExporter = false
     @State private var searchQuery = ""
     @AppStorage("browseLayout") private var browseLayout: MediaBrowseLayout = .list
     @State private var connectionToRemove: SMBConnection?
     @State private var connectionToEdit: SMBConnection?
     @State private var webdavToRemove: WebDAVConnection?
     @State private var webdavToEdit: WebDAVConnection?
+    @State private var mediaServerToRemove: MediaServerConnection?
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -72,6 +78,44 @@ struct RootView: View {
                     try await store.addDirectStream(title: title, urlString: urlString)
                 }
             }
+            .sheet(isPresented: $showingMediaServerConnection) {
+                MediaServerConnectionSheet { draft in
+                    try await store.addMediaServer(draft)
+                }
+            }
+            .sheet(item: $inspectedItem) { item in
+                MediaDetailSheet(
+                    item: item,
+                    store: store,
+                    onPlay: { Task { await store.play(item) } },
+                    onDismiss: { inspectedItem = nil }
+                )
+            }
+            .fileExporter(
+                isPresented: $showingBackupExporter,
+                document: backupExportDocument,
+                contentType: .json,
+                defaultFilename: "AetherFilm-Library-Backup"
+            ) { result in
+                if case .failure(let error) = result, (error as NSError).code != NSUserCancelledError {
+                    store.errorMessage = "导出媒体库备份失败：\(error.localizedDescription)"
+                }
+                backupExportDocument = nil
+            }
+            .fileImporter(isPresented: $showingBackupImporter, allowedContentTypes: [.json], allowsMultipleSelection: false) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    Task {
+                        let scoped = url.startAccessingSecurityScopedResource()
+                        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                        do {
+                            let data = try Data(contentsOf: url)
+                            try await store.importLibraryBackup(from: data)
+                        } catch {
+                            store.errorMessage = "导入媒体库备份失败：\(error.localizedDescription)"
+                        }
+                    }
+                }
+            }
             .alert("新建播放列表", isPresented: $showingNewPlaylist) {
                 TextField("播放列表名称", text: $newPlaylistName)
                 Button("取消", role: .cancel) { newPlaylistName = "" }
@@ -116,6 +160,15 @@ struct RootView: View {
                 }
             } message: { _ in
                 Text("会移除连接和保存的登录信息。服务器上的视频会保留。")
+            }
+            .confirmationDialog("移除这个媒体服务器？", isPresented: removingMediaServer,
+                                titleVisibility: .visible, presenting: mediaServerToRemove) { source in
+                Button("移除服务器", role: .destructive) {
+                    Task { await store.removeMediaServer(source) }
+                    mediaServerToRemove = nil
+                }
+            } message: { _ in
+                Text("会移除服务器连接与保存的访问令牌，不会影响服务器上的影片。")
             }
     }
 
@@ -202,6 +255,11 @@ struct RootView: View {
                             }
                             .accessibilityIdentifier("library.connectWebDAV")
 
+                            Button("连接 Jellyfin / Emby", systemImage: "server.rack") {
+                                showingMediaServerConnection = true
+                            }
+                            .accessibilityIdentifier("library.connectMediaServer")
+
                             Button("添加网络地址", systemImage: "link.badge.plus") {
                                 showingDirectStream = true
                             }
@@ -221,6 +279,14 @@ struct RootView: View {
                 Label("本地文件", systemImage: "folder")
                     .tag(AppSection.local)
                     .accessibilityIdentifier("sidebar.local")
+                Label("电影", systemImage: "film")
+                    .badge(store.organizedLibrary.movies.count)
+                    .tag(AppSection.movies)
+                    .accessibilityIdentifier("sidebar.movies")
+                Label("剧集", systemImage: "tv")
+                    .badge(store.organizedLibrary.shows.count)
+                    .tag(AppSection.tvShows)
+                    .accessibilityIdentifier("sidebar.tvShows")
                 Label("继续观看", systemImage: "play.circle")
                     .badge(store.continueItems.count)
                     .tag(AppSection.continueWatching)
@@ -229,6 +295,10 @@ struct RootView: View {
                     .badge(store.favoriteItems.count)
                     .tag(AppSection.favorites)
                     .accessibilityIdentifier("sidebar.favorites")
+                Label("离线下载", systemImage: "arrow.down.circle")
+                    .badge(store.downloadedItems.count)
+                    .tag(AppSection.downloads)
+                    .accessibilityIdentifier("sidebar.downloads")
             } header: {
                 Text("观看")
                     #if os(macOS)
@@ -258,6 +328,14 @@ struct RootView: View {
                             Button("移除片源", role: .destructive) { webdavToRemove = source }
                         }
                 }
+                ForEach(store.mediaServerConnections) { source in
+                    Label(source.name, systemImage: "server.rack")
+                        .tag(AppSection.mediaServer(source.id))
+                        .accessibilityIdentifier("sidebar.mediaserver." + source.id.uuidString)
+                        .contextMenu {
+                            Button("移除服务器", role: .destructive) { mediaServerToRemove = source }
+                        }
+                }
                 Button {
                     showingSMBConnection = true
                 } label: {
@@ -270,6 +348,12 @@ struct RootView: View {
                     Label("连接 WebDAV", systemImage: "globe.badge.chevron.backward")
                 }
                 .accessibilityIdentifier("sidebar.connectWebDAV")
+                Button {
+                    showingMediaServerConnection = true
+                } label: {
+                    Label("连接 Jellyfin / Emby", systemImage: "server.rack")
+                }
+                .accessibilityIdentifier("sidebar.connectMediaServer")
                 Button {
                     showingDirectStream = true
                 } label: {
@@ -387,7 +471,18 @@ struct RootView: View {
                     ProgressView()
                         .controlSize(.small)
                         .accessibilityLabel("正在刷新目录")
-                } else if store.activeRemoteSource != nil {
+                } else if store.activeRemoteSource != nil || store.selectedMediaServer != nil {
+                    if store.selectedMediaServer != nil, !store.mediaServerTrail.isEmpty {
+                        Button {
+                            Task { await store.popMediaServerFolder() }
+                        } label: {
+                            Image(systemName: "chevron.left")
+                        }
+                        .buttonStyle(.glass)
+                        .help("返回上一级")
+                        .accessibilityLabel("返回上一级")
+                        .accessibilityIdentifier("browser.up")
+                    }
                     Button(action: retry) {
                         Image(systemName: "arrow.clockwise")
                     }
@@ -553,6 +648,22 @@ struct RootView: View {
                     }
                 }
             }
+            Section("媒体库备份") {
+                Button("导出媒体库备份…", systemImage: "square.and.arrow.up") {
+                    do {
+                        let data = try store.exportLibraryBackup()
+                        backupExportDocument = LibraryBackupDocument(data: data)
+                        showingBackupExporter = true
+                    } catch {
+                        store.errorMessage = error.localizedDescription
+                    }
+                }
+                .accessibilityIdentifier("library.exportBackup")
+                Button("导入媒体库备份…", systemImage: "square.and.arrow.down") {
+                    showingBackupImporter = true
+                }
+                .accessibilityIdentifier("library.importBackup")
+            }
         } label: {
             Image(systemName: store.watchFilter == .all ? "arrow.up.arrow.down.circle" : "line.3.horizontal.decrease.circle.fill")
         }
@@ -564,7 +675,14 @@ struct RootView: View {
     private var fileList: some View {
         ScrollViewReader { proxy in
             Group {
-                if browseLayout == .grid {
+                if store.section == .tvShows, searchQuery.isEmpty, store.watchFilter == .all {
+                    TVShowsBrowserView(
+                        shows: store.organizedLibrary.shows,
+                        store: store,
+                        onPlay: { item in Task { await store.play(item) } },
+                        onInspect: { item in inspectedItem = item }
+                    )
+                } else if browseLayout == .grid {
                     gridBrowser
                 } else {
                     listBrowser
@@ -679,11 +797,7 @@ struct RootView: View {
 
     private func mediaButton(_ item: MediaItem, asCard: Bool) -> some View {
         Button {
-            if item.isDirectory {
-                Task { await store.browse(path: item.path) }
-            } else {
-                Task { await store.play(item) }
-            }
+            Task { await store.play(item) }
         } label: {
             if asCard {
                 MediaCardView(item: item, progress: store.progress(for: item), isFavorite: store.isFavorite(item))
@@ -698,9 +812,12 @@ struct RootView: View {
         .contextMenu {
             if item.isDirectory {
                 Button("打开文件夹", systemImage: "folder") {
-                    Task { await store.browse(path: item.path) }
+                    Task { await store.play(item) }
                 }
             } else {
+                Button("影片详情", systemImage: "info.circle") {
+                    inspectedItem = item
+                }
                 Button("从头播放", systemImage: "play.fill") {
                     Task {
                         await store.clearProgress(item)
@@ -710,6 +827,21 @@ struct RootView: View {
                 Button(store.isFavorite(item) ? "取消收藏" : "加入收藏",
                        systemImage: store.isFavorite(item) ? "star.slash" : "star") {
                     Task { await store.toggleFavorite(item) }
+                }
+                if item.sourceID != nil {
+                    if store.activeDownloadProgress[item.id] != nil {
+                        Button("取消离线下载", systemImage: "xmark.circle") {
+                            store.cancelOfflineDownload(item)
+                        }
+                    } else if store.isDownloadedOffline(item) {
+                        Button("删除离线副本", systemImage: "trash", role: .destructive) {
+                            Task { await store.deleteOfflineDownload(item) }
+                        }
+                    } else {
+                        Button("离线下载", systemImage: "arrow.down.circle") {
+                            Task { await store.downloadForOffline(item) }
+                        }
+                    }
                 }
                 if !store.playlists.isEmpty {
                     Menu("加入播放列表", systemImage: "music.note.list") {
@@ -764,6 +896,24 @@ struct RootView: View {
                     secondaryIdentifier: "library.empty.connectNAS",
                     identifier: "library.empty"
                 )
+            case .movies:
+                StatePlaceholder(title: "还没有电影", symbol: "film",
+                                 description: "导入电影文件或连接 NAS 后，非剧集影片会自动归类到这里。",
+                                 actionTitle: "打开本地文件", action: {
+                                     Task { await store.select(.local) }
+                                 }, identifier: "movies.empty")
+            case .tvShows:
+                StatePlaceholder(title: "还没有剧集", symbol: "tv",
+                                 description: "包含季集编号（如 S01E01）的视频会自动按剧集与季度分组显示。",
+                                 actionTitle: "打开本地文件", action: {
+                                     Task { await store.select(.local) }
+                                 }, identifier: "tvShows.empty")
+            case .downloads:
+                StatePlaceholder(title: "还没有离线下载", symbol: "arrow.down.circle",
+                                 description: "在 NAS 或媒体服务器视频上选择“离线下载”，即可断网观看。",
+                                 actionTitle: "打开本地文件", action: {
+                                     Task { await store.select(.local) }
+                                 }, identifier: "downloads.empty")
             case .continueWatching:
                 StatePlaceholder(title: "还没有观看记录", symbol: "play.circle",
                                  description: "播放过的视频会出现在这里，随时接着看。",
@@ -782,7 +932,7 @@ struct RootView: View {
                                  actionTitle: "打开本地文件", action: {
                                      Task { await store.select(.local) }
                                  }, identifier: "playlist.empty")
-            case .smb, .webdav:
+            case .smb, .webdav, .mediaServer:
                 StatePlaceholder(title: "这个目录没有视频", symbol: "folder",
                                  description: "请选择其他目录，或刷新查看新加入的文件。",
                                  actionTitle: "刷新", action: retry, identifier: "browser.empty")
@@ -794,17 +944,23 @@ struct RootView: View {
         Menu {
             Button("本地文件", systemImage: "folder") { select(.local) }
                 .accessibilityIdentifier("source.local")
+            Button("电影", systemImage: "film") { select(.movies) }
+                .accessibilityIdentifier("source.movies")
+            Button("剧集", systemImage: "tv") { select(.tvShows) }
+                .accessibilityIdentifier("source.tvShows")
             Button("继续观看", systemImage: "play.circle") { select(.continueWatching) }
                 .accessibilityIdentifier("source.continue")
             Button("我的收藏", systemImage: "star") { select(.favorites) }
                 .accessibilityIdentifier("source.favorites")
+            Button("离线下载", systemImage: "arrow.down.circle") { select(.downloads) }
+                .accessibilityIdentifier("source.downloads")
             if !store.playlists.isEmpty {
                 Divider()
                 ForEach(store.playlists) { playlist in
                     Button(playlist.name, systemImage: "music.note.list") { select(.playlist(playlist.id)) }
                 }
             }
-            if !store.connections.isEmpty || !store.webdavConnections.isEmpty {
+            if !store.connections.isEmpty || !store.webdavConnections.isEmpty || !store.mediaServerConnections.isEmpty {
                 Divider()
                 ForEach(store.connections) { source in
                     Button(source.name, systemImage: "externaldrive") { select(.smb(source.id)) }
@@ -814,12 +970,18 @@ struct RootView: View {
                     Button(source.name, systemImage: "globe") { select(.webdav(source.id)) }
                         .accessibilityIdentifier("source.webdav." + source.id.uuidString)
                 }
+                ForEach(store.mediaServerConnections) { source in
+                    Button(source.name, systemImage: "server.rack") { select(.mediaServer(source.id)) }
+                        .accessibilityIdentifier("source.mediaserver." + source.id.uuidString)
+                }
             }
             Divider()
             Button("连接 SMB", systemImage: "plus.circle") { showingSMBConnection = true }
                 .accessibilityIdentifier("source.connectSMB")
             Button("连接 WebDAV", systemImage: "globe.badge.chevron.backward") { showingWebDAVConnection = true }
                 .accessibilityIdentifier("source.connectWebDAV")
+            Button("连接 Jellyfin / Emby", systemImage: "server.rack") { showingMediaServerConnection = true }
+                .accessibilityIdentifier("source.connectMediaServer")
         } label: {
             Image(systemName: "sidebar.left")
         }
@@ -838,6 +1000,8 @@ struct RootView: View {
                 .accessibilityIdentifier("library.connectSMB")
             Button("连接 WebDAV", systemImage: "globe.badge.chevron.backward") { showingWebDAVConnection = true }
                 .accessibilityIdentifier("library.connectWebDAV")
+            Button("连接 Jellyfin / Emby", systemImage: "server.rack") { showingMediaServerConnection = true }
+                .accessibilityIdentifier("library.connectMediaServer")
             Button("新建播放列表", systemImage: "text.badge.plus") { showingNewPlaylist = true }
                 .accessibilityIdentifier("library.createPlaylist")
         } label: {
@@ -859,6 +1023,10 @@ struct RootView: View {
         Binding(get: { webdavToRemove != nil }, set: { if !$0 { webdavToRemove = nil } })
     }
 
+    private var removingMediaServer: Binding<Bool> {
+        Binding(get: { mediaServerToRemove != nil }, set: { if !$0 { mediaServerToRemove = nil } })
+    }
+
     private var renamingPlaylist: Binding<Bool> {
         Binding(get: { playlistToRename != nil }, set: { if !$0 { playlistToRename = nil; renamePlaylistName = "" } })
     }
@@ -866,11 +1034,15 @@ struct RootView: View {
     private var navigationTitle: String {
         switch store.section {
         case .local: "本地文件"
+        case .movies: "电影"
+        case .tvShows: "剧集"
         case .continueWatching: "继续观看"
         case .favorites: "我的收藏"
+        case .downloads: "离线下载"
         case .playlist: store.selectedPlaylist?.name ?? "播放列表"
         case .smb: store.selectedConnection?.name ?? "SMB"
         case .webdav: store.selectedWebDAVConnection?.name ?? "WebDAV"
+        case .mediaServer: store.selectedMediaServer?.name ?? "媒体服务器"
         }
     }
 
@@ -883,7 +1055,16 @@ struct RootView: View {
             return store.currentPath.split(separator: "/").last.map(String.init)
                 ?? store.selectedWebDAVConnection?.name ?? "WebDAV 目录"
         }
+        if let server = store.selectedMediaServer {
+            return store.mediaServerTrail.last?.name ?? server.name
+        }
         switch store.section {
+        case .movies:
+            return "电影库"
+        case .tvShows:
+            return "剧集库"
+        case .downloads:
+            return "离线缓存视频"
         case .continueWatching:
             return "上次看到这里"
         case .favorites:
@@ -904,7 +1085,18 @@ struct RootView: View {
             let path = store.currentPath.isEmpty ? "/" : "/" + store.currentPath
             return "WebDAV · \(dav.host)\(path) · \(store.displayItems.count) 个项目"
         }
+        if let server = store.selectedMediaServer {
+            let trail = store.mediaServerTrail.map(\.name).joined(separator: " / ")
+            let suffix = trail.isEmpty ? "媒体库首页" : trail
+            return "\(server.kind.label) · \(suffix) · \(store.displayItems.count) 个项目"
+        }
         switch store.section {
+        case .movies:
+            return "\(store.organizedLibrary.movies.count) 部电影"
+        case .tvShows:
+            return "\(store.organizedLibrary.shows.count) 部剧集 · 智能按季与集数整理"
+        case .downloads:
+            return "\(store.downloadedItems.count) 部已缓存视频 · 支持断网本地播放"
         case .continueWatching:
             return "\(store.continueItems.count) 部视频 · 观看进度保存在这台设备"
         case .favorites:
@@ -912,18 +1104,22 @@ struct RootView: View {
         case .playlist:
             return "\(store.displayItems.count) 部视频 · 自定义播放列表"
         default:
-            return "\(store.localItems.count) 部视频 · 支持本地文件和 SMB / WebDAV NAS"
+            return "\(store.localItems.count) 部视频 · 支持本地文件、SMB / WebDAV 与 Jellyfin / Emby"
         }
     }
 
     private var sourceSymbol: String {
         switch store.section {
         case .local: "folder"
+        case .movies: "film"
+        case .tvShows: "tv"
         case .continueWatching: "play.circle"
         case .favorites: "star"
+        case .downloads: "arrow.down.circle"
         case .playlist: "music.note.list"
         case .smb: "externaldrive.connected.to.line.below"
         case .webdav: "globe"
+        case .mediaServer: "server.rack"
         }
     }
 
@@ -951,6 +1147,10 @@ struct RootView: View {
     private func retry() {
         Task {
             if store.activeRemoteSource != nil { await store.browse(path: store.currentPath) }
+            else if store.selectedMediaServer != nil {
+                let current = store.mediaServerTrail.last
+                await store.browseMediaServer(parentID: current?.id, folderTitle: current?.name)
+            }
             else { await store.select(store.section) }
         }
     }
